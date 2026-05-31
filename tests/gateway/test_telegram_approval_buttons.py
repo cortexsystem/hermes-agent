@@ -443,6 +443,10 @@ class TestTelegramApprovalCallback:
             assert review_task.assignee == "reviewer"
             assert review_task.workspace_kind == "dir"
             assert review_task.workspace_path == str(tmp_path)
+            subs = kb.list_notify_subs(conn, review_id)
+            assert len(subs) == 1
+            assert subs[0]["platform"] == "telegram"
+            assert subs[0]["chat_id"] == "12345"
         finally:
             conn.close()
         query.answer.assert_called_once_with(text="Review & fix queued.")

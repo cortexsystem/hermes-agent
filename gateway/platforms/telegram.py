@@ -3734,6 +3734,14 @@ class TelegramAdapter(BasePlatformAdapter):
                             author="telegram",
                             priority=max(int(getattr(task, "priority", 0) or 0), 0) + 1,
                         )
+                        _kb.add_notify_sub(
+                            conn,
+                            task_id=review_task.id,
+                            platform="telegram",
+                            chat_id=str(payload.get("chat_id") or query_chat_id or ""),
+                            thread_id=str(payload.get("thread_id") or query_thread_id or ""),
+                            user_id=caller_id or None,
+                        )
                         visible = (
                             f"🤖 Kanban review queued: {_task_ref()} → "
                             f"{review_task.title} ({review_task.id})\n"

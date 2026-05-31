@@ -5111,6 +5111,7 @@ class GatewayRunner:
         reason: str = "",
         blocked_event_id: Optional[int] = None,
         blocked_run_id: Optional[int] = None,
+        auto_review_queued: bool = False,
     ) -> Optional[list[list[dict[str, str]]]]:
         """Build Telegram inline action rows for Kanban notifications.
 
@@ -5139,6 +5140,11 @@ class GatewayRunner:
             ]]
         if kind == "blocked":
             if reason.strip().lower().startswith("review-required"):
+                if auto_review_queued:
+                    return [[
+                        {"text": "Details", "callback_data": cb("v")},
+                        {"text": "Approve", "callback_data": cb("d")},
+                    ]]
                 return [[
                     {"text": "Review & fix", "callback_data": cb("h")},
                 ], [
@@ -5155,6 +5161,65 @@ class GatewayRunner:
                 {"text": "Retry", "callback_data": cb("r")},
             ]]
         return None
+
+    def _kanban_auto_review_required_enabled(self) -> bool:
+        """Return whether review-required blocks should queue a verifier automatically."""
+        raw = os.getenv("HERMES_KANBAN_AUTO_REVIEW_REQUIRED", "").strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+        if raw in {"0", "false", "no", "off"}:
+            return False
+        try:
+            from hermes_cli.config import load_config as _load_full_config
+            cfg = _load_full_config()
+            kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+            if isinstance(kanban_cfg, dict):
+                return bool(kanban_cfg.get("auto_review_required", False))
+        except Exception:
+            logger.debug("kanban notifier: failed to read auto_review_required config", exc_info=True)
+        return False
+
+    def _kanban_queue_review_required_task(
+        self,
+        *,
+        sub: dict,
+        board: Optional[str],
+        notifier_profile: Optional[str],
+    ) -> Optional[dict[str, str]]:
+        """Create the idempotent verifier task for a review-required block.
+
+        The original worker card stays blocked until an independent review task
+        verifies it. The review card inherits the requester notification
+        subscription so the human sees the verifier result without pressing a
+        button or polling the board.
+        """
+        from hermes_cli import kanban as _kanban_cli
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board)
+        try:
+            target = _kb.get_task(conn, sub["task_id"])
+            if target is None or target.status != "blocked":
+                return None
+            review_task = _kanban_cli.create_review_task_for_target(
+                conn,
+                target,
+                assignee="reviewer",
+                author="kanban-notifier",
+                priority=max(int(getattr(target, "priority", 0) or 0), 0) + 1,
+            )
+            _kb.add_notify_sub(
+                conn,
+                task_id=review_task.id,
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                user_id=sub.get("user_id"),
+                notifier_profile=notifier_profile,
+            )
+            return {"id": review_task.id, "title": review_task.title}
+        finally:
+            conn.close()
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -5356,6 +5421,28 @@ class GatewayRunner:
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
                         action_reason = ""
+                        auto_review = None
+                        if kind == "blocked":
+                            payload_reason = ""
+                            if ev.payload and ev.payload.get("reason"):
+                                payload_reason = str(ev.payload["reason"])
+                            if (
+                                payload_reason.strip().lower().startswith("review-required")
+                                and self._kanban_auto_review_required_enabled()
+                            ):
+                                try:
+                                    auto_review = await asyncio.to_thread(
+                                        self._kanban_queue_review_required_task,
+                                        sub=sub,
+                                        board=board_slug,
+                                        notifier_profile=notifier_profile,
+                                    )
+                                except Exception as review_exc:
+                                    logger.warning(
+                                        "kanban notifier: auto-review queue failed for %s on board %s: %s",
+                                        sub["task_id"], board_slug, review_exc,
+                                        exc_info=True,
+                                    )
                         if kind == "completed":
                             handoff_text = _kanban_completion_handoff_text(
                                 event_payload=ev.payload,
@@ -5375,6 +5462,14 @@ class GatewayRunner:
                                 action_reason = str(ev.payload['reason'])
                                 reason = f": {action_reason[:160]}"
                             msg = f"⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
+                            if auto_review:
+                                review_title = str(auto_review.get("title") or auto_review.get("id") or "review task")
+                                if len(review_title) > 90:
+                                    review_title = review_title[:89].rstrip() + "…"
+                                msg += (
+                                    f"\n🤖 Hermes review queued: {auto_review.get('id')}"
+                                    f" — {review_title}"
+                                )
                         elif kind == "gave_up":
                             err = ""
                             if ev.payload and ev.payload.get("error"):
@@ -5411,6 +5506,7 @@ class GatewayRunner:
                                 reason=action_reason,
                                 blocked_event_id=ev.id if kind == "blocked" else None,
                                 blocked_run_id=ev.run_id if kind == "blocked" else None,
+                                auto_review_queued=bool(auto_review) if kind == "blocked" else False,
                             )
                             if keyboard:
                                 metadata["telegram_inline_keyboard"] = keyboard

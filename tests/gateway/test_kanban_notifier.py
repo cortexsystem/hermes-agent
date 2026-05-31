@@ -170,6 +170,38 @@ def test_kanban_blocked_notifications_include_safe_telegram_actions(tmp_path, mo
     assert any(payload["action"] == "d" and payload["review_required"] for payload in payloads)
 
 
+def test_kanban_blocked_review_required_auto_queues_review_when_enabled(tmp_path, monkeypatch):
+    db_path = tmp_path / "blocked-auto-review.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_AUTO_REVIEW_REQUIRED", "1")
+    kb.init_db()
+    tid = _create_blocked_subscription()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    text = adapter.sent[0]["text"]
+    assert "review queued" in text.lower()
+    assert tid in text
+    keyboard = adapter.sent[0]["metadata"].get("telegram_inline_keyboard")
+    assert [[button["text"] for button in row] for row in keyboard] == [["Details", "Approve"]]
+
+    conn = kb.connect()
+    try:
+        tasks = kb.list_tasks(conn)
+        review_tasks = [t for t in tasks if t.title.startswith(f"Review {tid}:")]
+        assert len(review_tasks) == 1
+        subs = kb.list_notify_subs(conn, review_tasks[0].id)
+    finally:
+        conn.close()
+    assert len(subs) == 1
+    assert subs[0]["platform"] == "telegram"
+    assert subs[0]["chat_id"] == "chat-1"
+
+
 def test_kanban_blocked_non_review_notifications_ask_for_input_not_review_loop(tmp_path, monkeypatch):
     db_path = tmp_path / "blocked-input-actions.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))

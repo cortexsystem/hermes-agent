@@ -1827,6 +1827,12 @@ DEFAULT_CONFIG = {
         # large bulk-load of triage tasks from spending a burst of aux
         # LLM calls in one tick. Excess tasks defer to the next tick.
         "auto_decompose_per_tick": 3,
+        # When true, a blocked task whose reason starts with
+        # `review-required` automatically gets an idempotent verifier task
+        # assigned to the reviewer profile. The original requester is
+        # subscribed to the verifier task, so normal operation becomes
+        # launch-and-leave; Telegram buttons remain for details/override only.
+        "auto_review_required": False,
         # Stale detection: running tasks that have exceeded this many
         # seconds without a heartbeat (since ``last_heartbeat_at``) are
         # auto-reclaimed to ``ready`` on the next dispatcher tick. The
