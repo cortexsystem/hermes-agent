@@ -334,6 +334,59 @@ class TestTelegramApprovalCallback:
         assert f"task={tid}" in caplog.text
 
     @pytest.mark.asyncio
+    async def test_kanban_retry_callback_reports_already_queued_for_ready_task(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-retry-ready-callback.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Already retryable", assignee="worker")
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.status == "ready"
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "r",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.status == "ready"
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Retry already queued.")
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        assert sent["text"].startswith("↻ Kanban retry already queued: Already retryable")
+        assert tid in sent["text"]
+
+    @pytest.mark.asyncio
     async def test_kanban_archive_callback_sends_visible_confirmation(self, tmp_path, monkeypatch):
         db_path = tmp_path / "kanban-archive-callback.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))

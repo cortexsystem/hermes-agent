@@ -3757,15 +3757,21 @@ class TelegramAdapter(BasePlatformAdapter):
                                 _log_outcome("retry_stale")
                                 await query.answer(text="Kanban action is stale; request a fresh notification.")
                                 return
-                        ok = _kb.unblock_task(conn, task_id)
-                        answer = "Retry queued." if ok else "Task is not blocked/scheduled."
-                        visible = (
-                            f"↻ Kanban retry queued: {_task_ref()}"
-                            if ok else f"↻ Kanban retry not queued: {_task_ref()} is not blocked/scheduled."
-                        )
+                        if task.status in {"ready", "todo"}:
+                            answer = "Retry already queued."
+                            visible = f"↻ Kanban retry already queued: {_task_ref()}"
+                            outcome = "retry_already_queued"
+                        else:
+                            ok = _kb.unblock_task(conn, task_id)
+                            answer = "Retry queued." if ok else "Task is not blocked/scheduled."
+                            visible = (
+                                f"↻ Kanban retry queued: {_task_ref()}"
+                                if ok else f"↻ Kanban retry not queued: {_task_ref()} is not blocked/scheduled."
+                            )
+                            outcome = "retry_queued" if ok else "retry_not_blocked"
                         await _send_kanban_confirmation(visible)
                         await query.answer(text=answer)
-                        _log_outcome("retry_queued" if ok else "retry_not_blocked")
+                        _log_outcome(outcome)
                     elif action == "a":
                         ok = _kb.archive_task(conn, task_id)
                         answer = "Archived." if ok else "Task was already archived."
