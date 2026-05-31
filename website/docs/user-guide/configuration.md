@@ -1147,6 +1147,17 @@ agent:
   tool_use_enforcement: ["gpt", "codex", "gemini", "grok", "my-custom-model"]
 ```
 
+## Long-Action Routing Guidance
+
+Hermes can also inject a short advisory policy for work that is likely to take more than 2-3 minutes. The guidance is tool-aware: it only names routing surfaces that are actually loaded in the current session, such as `terminal(background=True, notify_on_complete=True)` for long shell commands, `delegate_task` for short parallel subtasks, `cronjob` for scheduled work, or Kanban (`kanban_create`) for durable multi-agent follow-up.
+
+```yaml
+agent:
+  long_action_routing_guidance: true   # default; set false to disable
+```
+
+This is intentionally advisory rather than automatic. Hermes should not move work out of the current turn when the user explicitly asked to stay inline, when scope is ambiguous, or before a risky/destructive action has been confirmed. The purpose is to keep the main chat free during predictable long loops without surprising the user.
+
 ## TTS Configuration
 
 ```yaml

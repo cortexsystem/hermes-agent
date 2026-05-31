@@ -176,6 +176,63 @@ def _connect(board: Optional[str] = None):
     return kb, kb.connect(board=board)
 
 
+def _session_env(name: str, default: str = "") -> str:
+    """Read gateway session context with an os.environ fallback."""
+    try:
+        from gateway.session_context import get_session_env
+        return get_session_env(name, default)
+    except Exception:
+        return os.environ.get(name, default)
+
+
+def _propagate_notify_subscriptions(kb, conn, new_tid: str, parents: list[str]) -> None:
+    """Best-effort notification continuity for tool-created Kanban tasks.
+
+    Gateway slash-created root tasks are auto-subscribed in gateway/run.py.
+    When a worker later fans out child tasks with kanban_create(parents=[...]),
+    copy parent subscriptions so terminal child events still reach the same
+    origin chat. If an orchestrator agent creates a task directly inside a
+    live gateway session, also subscribe that current session origin.
+    """
+    seen: set[tuple[str, str, str]] = set()
+    for parent_id in parents:
+        try:
+            for sub in kb.list_notify_subs(conn, task_id=str(parent_id)):
+                key = (
+                    str(sub.get("platform") or ""),
+                    str(sub.get("chat_id") or ""),
+                    str(sub.get("thread_id") or ""),
+                )
+                if key in seen or not key[0] or not key[1]:
+                    continue
+                seen.add(key)
+                kb.add_notify_sub(
+                    conn,
+                    task_id=new_tid,
+                    platform=key[0],
+                    chat_id=key[1],
+                    thread_id=key[2] or None,
+                    user_id=sub.get("user_id") or None,
+                    notifier_profile=sub.get("notifier_profile") or None,
+                )
+        except Exception:
+            logger.debug("kanban_create: parent notify-sub propagation failed", exc_info=True)
+
+    platform = (_session_env("HERMES_SESSION_PLATFORM", "") or "").lower()
+    chat_id = _session_env("HERMES_SESSION_CHAT_ID", "") or ""
+    thread_id = _session_env("HERMES_SESSION_THREAD_ID", "") or ""
+    if platform and chat_id and (platform, chat_id, thread_id) not in seen:
+        kb.add_notify_sub(
+            conn,
+            task_id=new_tid,
+            platform=platform,
+            chat_id=chat_id,
+            thread_id=thread_id or None,
+            user_id=_session_env("HERMES_SESSION_USER_ID", "") or None,
+            notifier_profile=os.environ.get("HERMES_PROFILE") or None,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Runtime-activity → board-heartbeat bridge (#31752)
 # ---------------------------------------------------------------------------
@@ -799,6 +856,7 @@ def _handle_create(args: dict, **kw) -> str:
                 session_id=session_id,
             )
             new_task = kb.get_task(conn, new_tid)
+            _propagate_notify_subscriptions(kb, conn, new_tid, list(parents))
             return _ok(
                 task_id=new_tid,
                 status=new_task.status if new_task else None,

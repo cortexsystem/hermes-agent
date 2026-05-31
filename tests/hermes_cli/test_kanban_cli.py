@@ -23,6 +23,10 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
+def _create_profile(kanban_home: Path, name: str) -> None:
+    (kanban_home / "profiles" / name).mkdir(parents=True, exist_ok=True)
+
+
 # ---------------------------------------------------------------------------
 # Workspace flag parsing
 # ---------------------------------------------------------------------------
@@ -164,6 +168,379 @@ def test_run_slash_json_output(kanban_home):
     assert payload["title"] == "jsontask"
     assert payload["assignee"] == "alice"
     assert payload["status"] == "ready"
+
+
+def test_run_slash_digest_summarizes_board_status(kanban_home):
+    import re
+
+    done_out = kc.run_slash("create 'ship digest docs' --assignee alice")
+    done_id = re.search(r"(t_[a-f0-9]+)", done_out).group(1)
+    kc.run_slash(f"complete {done_id} --summary 'docs shipped'")
+
+    blocked_out = kc.run_slash("create 'choose model lane' --assignee planner")
+    blocked_id = re.search(r"(t_[a-f0-9]+)", blocked_out).group(1)
+    kc.run_slash(f"claim {blocked_id}")
+    kc.run_slash(f"block {blocked_id} 'decision needed: use codex or claude?'")
+
+    running_out = kc.run_slash("create 'worker still running' --assignee builder")
+    running_id = re.search(r"(t_[a-f0-9]+)", running_out).group(1)
+    kc.run_slash(f"claim {running_id}")
+
+    kc.run_slash("create 'next ready task' --assignee reviewer")
+
+    out = kc.run_slash("digest --since 24h")
+
+    assert "## Kanban digest" in out
+    assert "Done since 24h: 1" in out
+    assert "✓ ship digest docs" in out
+    assert "Blocked: 1" in out
+    assert "⊘ choose model lane" in out
+    assert "Running: 1" in out
+    assert "● worker still running" in out
+    assert "Decision-needed: 1" in out
+    assert "Suggested next tasks: 1" in out
+    assert "▶ next ready task" in out
+
+
+def test_run_slash_digest_json_counts_and_since_filter(kanban_home):
+    import re
+    import time
+
+    recent_out = kc.run_slash("create 'recently done' --assignee alice")
+    recent_id = re.search(r"(t_[a-f0-9]+)", recent_out).group(1)
+    kc.run_slash(f"complete {recent_id}")
+
+    old_out = kc.run_slash("create 'old done' --assignee alice")
+    old_id = re.search(r"(t_[a-f0-9]+)", old_out).group(1)
+    kc.run_slash(f"complete {old_id}")
+    old_ts = int(time.time()) - 3 * 86400
+    with kb.connect() as conn:
+        conn.execute("UPDATE tasks SET completed_at=? WHERE id=?", (old_ts, old_id))
+        conn.execute(
+            "UPDATE task_runs SET ended_at=? WHERE task_id=?",
+            (old_ts, old_id),
+        )
+        conn.commit()
+
+    payload = json.loads(kc.run_slash("digest --since 24h --json"))
+
+    assert payload["since"] == "24h"
+    assert payload["counts"]["done_since"] == 1
+    assert [t["title"] for t in payload["done_since"]] == ["recently done"]
+
+
+def test_run_slash_review_creates_background_review_card(kanban_home, tmp_path):
+    src = tmp_path / "repo"
+    src.mkdir()
+    out = kc.run_slash(
+        f"create 'review-required: shipped feature' --assignee worker "
+        f"--body 'review-required handoff with tests' --workspace dir:{src} --json"
+    )
+    original_id = json.loads(out)["id"]
+
+    review_out = kc.run_slash(
+        f"review {original_id} --assignee verifier --json"
+    )
+    payload = json.loads(review_out)
+
+    assert payload["target_task_id"] == original_id
+    review = payload["review_task"]
+    assert review["title"] == f"Review {original_id}: review-required: shipped feature"
+    assert review["assignee"] == "verifier"
+    assert review["status"] == "ready"
+    assert review["workspace_kind"] == "dir"
+    assert review["workspace_path"] == str(src)
+    assert review["skills"] == ["requesting-code-review"]
+    assert "Do not trust the worker handoff blindly" in review["body"]
+    assert "## Result" in review["body"]
+    assert "safe marking of the original task done" in review["body"]
+
+    show = kc.run_slash(f"show {original_id}")
+    assert f"background review task created: {review['id']}" in show
+
+
+def test_run_slash_review_is_idempotent_by_default(kanban_home):
+    out = kc.run_slash("create 'needs review' --assignee worker --json")
+    original_id = json.loads(out)["id"]
+
+    first = json.loads(kc.run_slash(f"review {original_id} --assignee verifier --json"))
+    second = json.loads(kc.run_slash(f"review {original_id} --assignee verifier --json"))
+
+    assert second["review_task"]["id"] == first["review_task"]["id"]
+    with kb.connect() as conn:
+        tasks = [t for t in kb.list_tasks(conn) if t.title.startswith(f"Review {original_id}:")]
+    assert len(tasks) == 1
+
+
+def test_review_required_block_auto_creates_reviewer_and_copies_subscriber(kanban_home, tmp_path):
+    _create_profile(kanban_home, "reviewer")
+    src = tmp_path / "repo"
+    src.mkdir()
+    with kb.connect() as conn:
+        original_id = kb.create_task(
+            conn,
+            title="ship feature",
+            assignee="builder",
+            workspace_kind="dir",
+            workspace_path=str(src),
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=original_id,
+            platform="telegram",
+            chat_id="123",
+            thread_id="7",
+            user_id="u1",
+            notifier_profile="default",
+        )
+        assert kb.block_task(conn, original_id, reason="review-required: tests pass")
+
+        reviews = [
+            t for t in kb.list_tasks(conn)
+            if t.idempotency_key == f"kanban-review:{original_id}:1"
+        ]
+        assert len(reviews) == 1
+        review = reviews[0]
+        assert review.assignee == "reviewer"
+        assert review.status == "ready"
+        assert review.workspace_kind == "dir"
+        assert review.workspace_path == str(src)
+        assert review.skills == ["requesting-code-review"]
+        assert "Do not trust the worker handoff blindly" in (review.body or "")
+        assert kb.list_notify_subs(conn, review.id)[0]["chat_id"] == "123"
+
+
+def test_review_required_block_auto_review_is_idempotent(kanban_home):
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="ship once", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="review-required: ready")
+        assert kb.unblock_task(conn, original_id)
+        assert kb.block_task(conn, original_id, reason="review-required: ready")
+
+        reviews = [
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        ]
+        assert len(reviews) == 1
+
+
+def test_non_review_block_does_not_create_reviewer(kanban_home):
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="needs human", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="need product decision")
+
+        assert not [
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        ]
+
+
+def test_rejected_review_creates_followup_fix_for_original_assignee(kanban_home):
+    _create_profile(kanban_home, "builder")
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="bug fix", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="review-required: handoff")
+        review = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        )
+
+        assert kb.complete_task(
+            conn,
+            review.id,
+            summary="Review rejected: focused test still fails",
+            metadata={"approved": False, "requested_changes": "Fix the failing edge-case test."},
+        )
+
+        fixes = [
+            t for t in kb.list_tasks(conn)
+            if t.idempotency_key == f"kanban-fix:{original_id}:{review.id}"
+        ]
+        assert len(fixes) == 1
+        fix = fixes[0]
+        assert fix.assignee == "builder"
+        assert fix.status == "ready"
+        assert "Fix the failing edge-case test" in (fix.body or "")
+        parents = conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ?", (fix.id,)
+        ).fetchall()
+        assert [p["parent_id"] for p in parents] == [review.id]
+
+
+def test_approved_review_marks_original_done(kanban_home):
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="approved change", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="review-required: handoff")
+        review = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        )
+
+        assert kb.complete_task(
+            conn,
+            review.id,
+            summary="Review approved: tests and smoke pass",
+            metadata={"approved": True, "evidence": "pytest tests/foo.py -q"},
+        )
+
+        original = kb.get_task(conn, original_id)
+        assert original is not None
+        assert original.status == "done"
+        assert "Approved by independent review" in (kb.latest_summary(conn, original_id) or "")
+
+
+def test_nested_reject_fix_reject_fix_approve_marks_root_original_done(kanban_home):
+    _create_profile(kanban_home, "builder")
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="nested fix", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="review-required: handoff")
+        review1 = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        )
+        assert kb.complete_task(
+            conn,
+            review1.id,
+            summary="Review rejected: first issue",
+            metadata={"approved": False, "requested_changes": "fix first issue"},
+        )
+        fix1 = next(
+            t for t in kb.list_tasks(conn)
+            if t.idempotency_key == f"kanban-fix:{original_id}:{review1.id}"
+        )
+
+        assert kb.block_task(conn, fix1.id, reason="review-required: fix1 ready")
+        review2 = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{fix1.id}:")
+        )
+        assert kb.complete_task(
+            conn,
+            review2.id,
+            summary="Review rejected: second issue",
+            metadata={"approved": False, "requested_changes": "fix second issue"},
+        )
+        fix2 = next(
+            t for t in kb.list_tasks(conn)
+            if t.idempotency_key == f"kanban-fix:{original_id}:{review2.id}"
+        )
+
+        assert kb.block_task(conn, fix2.id, reason="review-required: fix2 ready")
+        review3 = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{fix2.id}:")
+        )
+        assert kb.complete_task(
+            conn,
+            review3.id,
+            summary="Review approved: now ok",
+            metadata={"approved": True},
+        )
+
+        original = kb.get_task(conn, original_id)
+        assert original is not None
+        assert original.status == "done"
+        saved_fix1 = kb.get_task(conn, fix1.id)
+        saved_fix2 = kb.get_task(conn, fix2.id)
+        assert saved_fix1 is not None
+        assert saved_fix2 is not None
+        assert saved_fix1.status == "done"
+        assert saved_fix2.status == "done"
+
+
+def test_nested_reject_fix_loop_stops_at_root_chain_max_cycles(kanban_home, monkeypatch):
+    monkeypatch.setattr(kb, "_AUTO_REVIEW_MAX_CYCLES", 3)
+    _create_profile(kanban_home, "builder")
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="loop cap", assignee="builder")
+        current_id = original_id
+        reviews = []
+        fixes = []
+
+        for cycle in range(1, 4):
+            assert kb.block_task(conn, current_id, reason=f"review-required: cycle {cycle}")
+            review = next(
+                t for t in kb.list_tasks(conn)
+                if (t.idempotency_key or "").startswith(f"kanban-review:{current_id}:")
+            )
+            reviews.append(review)
+            assert kb.complete_task(
+                conn,
+                review.id,
+                summary=f"Review rejected: cycle {cycle}",
+                metadata={"approved": False, "requested_changes": f"fix cycle {cycle}"},
+            )
+            matching_fixes = [
+                t for t in kb.list_tasks(conn)
+                if t.idempotency_key == f"kanban-fix:{original_id}:{review.id}"
+            ]
+            if cycle < 3:
+                assert len(matching_fixes) == 1
+                fixes.append(matching_fixes[0])
+                current_id = matching_fixes[0].id
+            else:
+                assert matching_fixes == []
+
+        all_tasks = kb.list_tasks(conn)
+        assert len([
+            t for t in all_tasks
+            if (t.idempotency_key or "").startswith("kanban-review:")
+        ]) == 3
+        assert len([
+            t for t in all_tasks
+            if (t.idempotency_key or "").startswith(f"kanban-fix:{original_id}:")
+        ]) == 2
+        root_comments = [c.body for c in kb.list_comments(conn, original_id)]
+        last_target_comments = [c.body for c in kb.list_comments(conn, current_id)]
+        comments = "\n".join(str(body or "") for body in root_comments + last_target_comments)
+        assert "auto review/fix loop stopped after 3 cycles" in comments
+        assert "human review required" in comments
+
+
+def test_review_required_block_with_missing_reviewer_profile_comments_config_error(kanban_home):
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="missing reviewer", assignee="builder")
+        assert kb.block_task(conn, original_id, reason="review-required: handoff")
+
+        reviews = [
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        ]
+        assert reviews == []
+        comments = [c.body for c in kb.list_comments(conn, original_id)]
+        assert any("configuration error" in (body or "").lower() for body in comments)
+        assert any("reviewer" in (body or "") for body in comments)
+
+
+def test_rejected_review_with_unknown_original_assignee_comments_config_error(kanban_home):
+    _create_profile(kanban_home, "reviewer")
+    with kb.connect() as conn:
+        original_id = kb.create_task(conn, title="unknown worker", assignee="worker")
+        assert kb.block_task(conn, original_id, reason="review-required: handoff")
+        review = next(
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-review:{original_id}:")
+        )
+        assert kb.complete_task(
+            conn,
+            review.id,
+            summary="Review rejected: needs fix",
+            metadata={"approved": False, "requested_changes": "fix it"},
+        )
+
+        fixes = [
+            t for t in kb.list_tasks(conn)
+            if (t.idempotency_key or "").startswith(f"kanban-fix:{original_id}:")
+        ]
+        assert fixes == []
+        comments = [c.body for c in kb.list_comments(conn, original_id)]
+        assert any("configuration error" in (body or "").lower() for body in comments)
+        assert any("worker" in (body or "") for body in comments)
 
 
 def test_run_slash_dispatch_dry_run_counts(kanban_home):

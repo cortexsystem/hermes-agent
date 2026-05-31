@@ -3502,6 +3502,350 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+_REVIEW_REQUIRED_RE = re.compile(r"^\s*review-required\b", re.IGNORECASE)
+_AUTO_REVIEW_ASSIGNEE = "reviewer"
+_AUTO_REVIEW_MAX_CYCLES = 5
+
+
+def _is_review_required_reason(reason: Optional[str]) -> bool:
+    return bool(reason and _REVIEW_REQUIRED_RE.search(str(reason)))
+
+
+def _profile_exists_for_auto_review(profile: Optional[str]) -> bool:
+    if not profile or not str(profile).strip():
+        return False
+    try:
+        import importlib
+
+        profile_mod = importlib.import_module("hermes_cli.profiles")
+        return bool(profile_mod.profile_exists(str(profile).strip()))
+    except Exception:
+        return False
+
+
+def _add_auto_review_config_error(conn: sqlite3.Connection, task_id: str, message: str) -> None:
+    body = f"configuration error: {message}"
+    if not any(str(c.body or "").strip() == body for c in list_comments(conn, task_id)):
+        add_comment(conn, task_id, "kanban-auto-review", body)
+
+
+def _resolve_root_original_task(conn: sqlite3.Connection, task: Task) -> Task:
+    root = task
+    seen = {task.id}
+    while True:
+        key = root.idempotency_key or ""
+        if not key.startswith("kanban-fix:"):
+            return root
+        parts = key.split(":")
+        if len(parts) < 3 or not parts[1] or parts[1] in seen:
+            return root
+        parent = get_task(conn, parts[1])
+        if not parent:
+            return root
+        seen.add(parent.id)
+        root = parent
+
+
+def _fix_chain_review_targets(conn: sqlite3.Connection, task: Task) -> list[Task]:
+    """Return prior fix/original tasks referenced by a nested fix task's review chain."""
+    chain: list[Task] = []
+    current = task
+    seen = {task.id}
+    while True:
+        key = current.idempotency_key or ""
+        if not key.startswith("kanban-fix:"):
+            return chain
+        parts = key.split(":")
+        if len(parts) < 3:
+            return chain
+        review = get_task(conn, parts[2])
+        if not review:
+            return chain
+        previous_id = _parse_review_target_id(review)
+        if not previous_id or previous_id in seen:
+            return chain
+        previous = get_task(conn, previous_id)
+        if not previous:
+            return chain
+        chain.append(previous)
+        seen.add(previous.id)
+        current = previous
+
+
+def _review_task_workspace(target: Task) -> tuple[str, Optional[str]]:
+    if target.workspace_path and target.workspace_kind in {"dir", "worktree"}:
+        return "dir", target.workspace_path
+    return "scratch", None
+
+
+def _copy_notify_subs(conn: sqlite3.Connection, source_task_id: str, dest_task_id: str) -> None:
+    """Copy existing notification subscribers from one task to another."""
+    for sub in list_notify_subs(conn, source_task_id):
+        platform = str(sub.get("platform") or "").strip()
+        chat_id = str(sub.get("chat_id") or "").strip()
+        if not platform or not chat_id:
+            continue
+        add_notify_sub(
+            conn,
+            task_id=dest_task_id,
+            platform=platform,
+            chat_id=chat_id,
+            thread_id=str(sub.get("thread_id") or "") or None,
+            user_id=sub.get("user_id"),
+            notifier_profile=sub.get("notifier_profile"),
+        )
+
+
+def _latest_review_cycle(conn: sqlite3.Connection, target_id: str) -> int:
+    prefix = f"kanban-review:{target_id}:"
+    rows = conn.execute(
+        "SELECT idempotency_key FROM tasks WHERE idempotency_key LIKE ? "
+        "AND status != 'archived'",
+        (prefix + "%",),
+    ).fetchall()
+    max_cycle = 0
+    for row in rows:
+        suffix = str(row["idempotency_key"] or "")[len(prefix):]
+        try:
+            max_cycle = max(max_cycle, int(suffix))
+        except ValueError:
+            continue
+    legacy = conn.execute(
+        "SELECT 1 FROM tasks WHERE idempotency_key = ? AND status != 'archived' LIMIT 1",
+        (f"kanban-review:{target_id}",),
+    ).fetchone()
+    if legacy:
+        max_cycle = max(max_cycle, 1)
+    return max_cycle
+
+
+def _review_target_id_from_task(review_task: Task) -> Optional[str]:
+    key = review_task.idempotency_key or ""
+    if key.startswith("kanban-review:"):
+        rest = key[len("kanban-review:"):]
+        return rest.split(":", 1)[0] or None
+    m = re.match(r"^Review\s+(t_[a-f0-9]+):", review_task.title or "")
+    return m.group(1) if m else None
+
+
+def _root_review_cycle_count(conn: sqlite3.Connection, root: Task) -> int:
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE status != 'archived' "
+        "AND (idempotency_key LIKE 'kanban-review:%' OR title LIKE 'Review t_%:%')"
+    ).fetchall()
+    count = 0
+    for row in rows:
+        review = Task.from_row(row)
+        target_id = _review_target_id_from_task(review)
+        if not target_id:
+            continue
+        target = get_task(conn, target_id)
+        if not target:
+            continue
+        if _resolve_root_original_task(conn, target).id == root.id:
+            count += 1
+    return count
+
+
+def _add_auto_review_loop_stop(conn: sqlite3.Connection, root: Task, target: Task) -> None:
+    body = f"auto review/fix loop stopped after {_AUTO_REVIEW_MAX_CYCLES} cycles; human review required"
+    for task_id in {root.id, target.id}:
+        if not any(str(c.body or "").strip() == body for c in list_comments(conn, task_id)):
+            add_comment(conn, task_id, "kanban-auto-review", body)
+
+
+def _build_auto_review_body(conn: sqlite3.Connection, target: Task) -> str:
+    workspace = target.workspace_path or "(no persistent workspace; inspect task comments/runs/logs)"
+    latest = latest_summary(conn, target.id) or ""
+    latest_section = f"\nLatest worker summary:\n{latest}\n" if latest else ""
+    return f"""Goal: Independently review Kanban task {target.id} ({target.title!r}).
+
+Target task:
+- id: {target.id}
+- title: {target.title}
+- status: {target.status}
+- assignee: {target.assignee or '-'}
+- workspace: {target.workspace_kind} @ {workspace}
+{latest_section}
+Autonomous review protocol:
+1. Inspect the target task, comments, latest run handoff, logs, workspace, and diff.
+2. Do not trust the worker handoff blindly. Verify changed files, run focused tests, and perform cheap smoke checks that materially increase confidence.
+3. If verification passes, complete this review task with metadata `{{"approved": true}}` and concrete evidence. The Kanban controller will mark the reviewed task done.
+4. If verification fails, complete this review task with metadata `{{"approved": false, "requested_changes": "..."}}` and concrete requested changes. The Kanban controller will create the next fix task automatically.
+5. If a real human decision is needed, block the reviewed task with a clear non-review-required blocker.
+
+Required mini-report format:
+## Result
+## Files changed
+## Verification
+## Problems / caveats
+## Suggested next task
+"""
+
+
+def _create_auto_review_task(conn: sqlite3.Connection, target: Task, *, reason: str) -> Optional[str]:
+    if not _profile_exists_for_auto_review(_AUTO_REVIEW_ASSIGNEE):
+        _add_auto_review_config_error(
+            conn,
+            target.id,
+            f"auto-review assignee profile {_AUTO_REVIEW_ASSIGNEE!r} does not exist; "
+            "cannot create review task",
+        )
+        return None
+
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key LIKE ? "
+        "AND status NOT IN ('done', 'archived') ORDER BY created_at DESC LIMIT 1",
+        (f"kanban-review:{target.id}:%",),
+    ).fetchone()
+    if existing:
+        return str(existing["id"])
+
+    root = _resolve_root_original_task(conn, target)
+    if _root_review_cycle_count(conn, root) >= _AUTO_REVIEW_MAX_CYCLES:
+        _add_auto_review_loop_stop(conn, root, target)
+        return None
+
+    cycle = _latest_review_cycle(conn, target.id) + 1
+    if cycle > _AUTO_REVIEW_MAX_CYCLES:
+        _add_auto_review_loop_stop(conn, root, target)
+        return None
+
+    ws_kind, ws_path = _review_task_workspace(target)
+    review_id = create_task(
+        conn,
+        title=f"Review {target.id}: {target.title}",
+        body=_build_auto_review_body(conn, target),
+        assignee=_AUTO_REVIEW_ASSIGNEE,
+        created_by="kanban-auto-review",
+        workspace_kind=ws_kind,
+        workspace_path=ws_path,
+        tenant=target.tenant,
+        priority=max(int(target.priority or 0), 0),
+        idempotency_key=f"kanban-review:{target.id}:{cycle}",
+        skills=["requesting-code-review"],
+    )
+    _copy_notify_subs(conn, target.id, review_id)
+    marker = f"background review task created: {review_id}"
+    if not any(str(c.body or "").strip() == marker for c in list_comments(conn, target.id)):
+        add_comment(conn, target.id, "kanban-auto-review", marker)
+    return review_id
+
+
+def _parse_review_target_id(review_task: Task) -> Optional[str]:
+    return _review_target_id_from_task(review_task)
+
+
+def _review_approved(summary: Optional[str], result: Optional[str], metadata: Optional[dict]) -> Optional[bool]:
+    if isinstance(metadata, dict) and "approved" in metadata:
+        return bool(metadata.get("approved"))
+    text = "\n".join(str(v or "") for v in (summary, result)).lower()
+    if "review approved" in text or "approved by independent review" in text:
+        return True
+    if "review rejected" in text or "rejected" in text or "requested changes" in text:
+        return False
+    return None
+
+
+def _requested_changes_text(summary: Optional[str], result: Optional[str], metadata: Optional[dict]) -> str:
+    if isinstance(metadata, dict):
+        for key in ("requested_changes", "problems", "feedback"):
+            value = metadata.get(key)
+            if value:
+                return str(value)
+    return (summary or result or "Review requested changes; inspect the review task for details.").strip()
+
+
+def _handle_completed_review(
+    conn: sqlite3.Connection,
+    review_task_id: str,
+    *,
+    summary: Optional[str],
+    result: Optional[str],
+    metadata: Optional[dict],
+) -> None:
+    review_task = get_task(conn, review_task_id)
+    if not review_task:
+        return
+    target_id = _parse_review_target_id(review_task)
+    if not target_id:
+        return
+    target = get_task(conn, target_id)
+    if not target:
+        return
+
+    approved = _review_approved(summary, result, metadata)
+    root = _resolve_root_original_task(conn, target)
+    approval_summary = (summary or result or "").strip()
+
+    if approved is True:
+        complete_task(
+            conn,
+            target.id,
+            summary=f"Approved by independent review {review_task.id}: {approval_summary}",
+            metadata={"review_task_id": review_task.id, "approved": True},
+        )
+        if root.id != target.id:
+            for prior in _fix_chain_review_targets(conn, target):
+                if prior.id == root.id or prior.status == "done":
+                    continue
+                complete_task(
+                    conn,
+                    prior.id,
+                    summary=f"Approved by follow-up fix review {review_task.id}: {approval_summary}",
+                    metadata={"review_task_id": review_task.id, "fix_task_id": target.id, "approved": True},
+                )
+            refreshed_root = get_task(conn, root.id)
+            if refreshed_root and refreshed_root.status != "done":
+                complete_task(
+                    conn,
+                    root.id,
+                    summary=f"Approved by follow-up fix review {review_task.id}: {approval_summary}",
+                    metadata={"review_task_id": review_task.id, "fix_task_id": target.id, "approved": True},
+                )
+        return
+
+    if approved is not False or target.status == "done":
+        return
+
+    fix_assignee = root.assignee
+    if not _profile_exists_for_auto_review(fix_assignee):
+        msg = (
+            f"original-assignee profile {fix_assignee!r} for root task {root.id} does not exist; "
+            "cannot create follow-up fix task"
+        )
+        _add_auto_review_config_error(conn, root.id, msg)
+        if root.id != target.id:
+            _add_auto_review_config_error(conn, target.id, msg)
+        return
+
+    if _root_review_cycle_count(conn, root) >= _AUTO_REVIEW_MAX_CYCLES:
+        _add_auto_review_loop_stop(conn, root, target)
+        return
+
+    feedback = _requested_changes_text(summary, result, metadata)
+    fix_id = create_task(
+        conn,
+        title=f"FIX {target.id}: {target.title}",
+        body=(
+            f"Review {review_task.id} rejected task {target.id}.\n\n"
+            f"Requested changes:\n{feedback}\n\n"
+            "Implement the requested changes in the target workspace, run focused verification, "
+            "then block this fix task with `review-required: ...` so the autonomous review loop continues."
+        ),
+        assignee=fix_assignee,
+        created_by="kanban-auto-review",
+        workspace_kind=target.workspace_kind,
+        workspace_path=target.workspace_path,
+        tenant=target.tenant,
+        priority=max(int(target.priority or 0), 0),
+        parents=[review_task.id],
+        idempotency_key=f"kanban-fix:{root.id}:{review_task.id}",
+        skills=root.skills,
+    )
+    _copy_notify_subs(conn, target.id, fix_id)
+    add_comment(conn, target.id, "kanban-auto-review", f"review {review_task.id} rejected; follow-up fix task created: {fix_id}")
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3679,6 +4023,13 @@ def complete_task(
     _clear_failure_counter(conn, task_id)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
+    _handle_completed_review(
+        conn,
+        task_id,
+        summary=summary,
+        result=result,
+        metadata=metadata,
+    )
     # Clean up the scratch workspace and any stale tmux session for the worker.
     _cleanup_workspace(conn, task_id)
     return True
@@ -4039,7 +4390,11 @@ def block_task(
                 summary=reason,
             )
         _append_event(conn, task_id, "blocked", {"reason": reason}, run_id=run_id)
-        return True
+    if _is_review_required_reason(reason):
+        target = get_task(conn, task_id)
+        if target is not None:
+            _create_auto_review_task(conn, target, reason=str(reason or ""))
+    return True
 
 
 

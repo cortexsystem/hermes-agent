@@ -54,6 +54,18 @@ def _create_completed_subscription(summary="done once"):
         conn.close()
 
 
+def _create_blocked_subscription(reason="review-required: needs human eyes"):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="blocked review", assignee="worker")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.claim_task(conn, tid, ttl_seconds=60, claimer="test-lock")
+        kb.block_task(conn, tid, reason=reason)
+        return tid
+    finally:
+        conn.close()
+
+
 def _unseen_terminal_events(tid):
     conn = kb.connect()
     try:
@@ -119,6 +131,216 @@ def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypa
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 
     assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["completed"]
+
+
+def test_kanban_blocked_notifications_include_safe_telegram_actions(tmp_path, monkeypatch):
+    db_path = tmp_path / "blocked-actions.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_blocked_subscription()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    keyboard = adapter.sent[0]["metadata"].get("telegram_inline_keyboard")
+    assert [[button["text"] for button in row] for row in keyboard] == [
+        ["Review & fix"],
+        ["Details", "Approve"],
+    ]
+    assert all(
+        button["callback_data"].startswith("kb:")
+        and len(button["callback_data"].encode("utf-8")) <= 64
+        for row in keyboard for button in row
+    )
+    payloads = list(runner._kanban_callback_tokens.values())
+    conn = kb.connect()
+    try:
+        blocked_event = [ev for ev in kb.list_events(conn, tid) if ev.kind == "blocked"][-1]
+    finally:
+        conn.close()
+    assert {payload["action"] for payload in payloads} == {"h", "v", "d"}
+    assert all(payload["task_id"] == tid for payload in payloads)
+    assert all(payload["chat_id"] == "chat-1" for payload in payloads)
+    assert all(payload["blocked_event_id"] == blocked_event.id for payload in payloads)
+    assert all(payload["blocked_run_id"] == blocked_event.run_id for payload in payloads)
+    assert all(payload["blocked_reason"] == "review-required: needs human eyes" for payload in payloads)
+    assert any(payload["action"] == "d" and payload["review_required"] for payload in payloads)
+
+
+def test_kanban_blocked_non_review_notifications_ask_for_input_not_review_loop(tmp_path, monkeypatch):
+    db_path = tmp_path / "blocked-input-actions.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    _create_blocked_subscription(reason="needs API key")
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    keyboard = adapter.sent[0]["metadata"].get("telegram_inline_keyboard")
+    assert [[button["text"] for button in row] for row in keyboard] == [["Details", "Retry"]]
+
+
+def test_kanban_completed_notifications_include_summary_and_archive_actions(tmp_path, monkeypatch):
+    db_path = tmp_path / "completed-actions.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    keyboard = adapter.sent[0]["metadata"].get("telegram_inline_keyboard")
+    assert [[button["text"] for button in row] for row in keyboard] == [["Details", "Archive"]]
+    assert all(
+        button["callback_data"].startswith("kb:")
+        and len(button["callback_data"].encode("utf-8")) <= 64
+        for row in keyboard for button in row
+    )
+    payloads = list(runner._kanban_callback_tokens.values())
+    assert {payload["action"] for payload in payloads} == {"s", "a"}
+    assert all(payload["task_id"] == tid for payload in payloads)
+    assert all(payload["chat_id"] == "chat-1" for payload in payloads)
+
+
+def test_kanban_completed_notification_falls_back_when_event_summary_is_heading_only(tmp_path, monkeypatch):
+    db_path = tmp_path / "completed-heading-only.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription(
+        summary="""## Result
+Fixed Telegram completion notifications so useful handoffs survive.
+
+## Verification
+pytest tests/gateway/test_kanban_notifier.py -q passed
+"""
+    )
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    text = adapter.sent[0]["text"]
+    assert "Summary: ## Result" not in text
+    assert "\n## Result" not in text
+    assert "Fixed Telegram completion notifications" in text
+    assert "Verification: pytest tests/gateway/test_kanban_notifier.py -q passed" in text
+
+
+def test_kanban_review_completion_notification_compacts_chain_title_and_keeps_result(tmp_path, monkeypatch):
+    db_path = tmp_path / "completed-review-chain-title.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="Review t_569a15b1: FIX t_99d840f1: FIX t_4b933710: AUTO: fully autonomous review/fix loop after worker handoff",
+            assignee="reviewer",
+        )
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.complete_task(
+            conn,
+            tid,
+            summary="""## Result
+Approved. The chained fix is verified.
+
+## Verification
+- focused Kanban tests passed
+""",
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    text = adapter.sent[0]["text"]
+    assert f"Kanban {tid} done — Review t_569a15b1" in text
+    assert "FIX t_99d840f1: FIX t_4b933710" not in text
+    assert "fully autonomous review/fix loop after worker handoff" not in text
+    assert "Result: Approved. The chained fix is verified." in text
+    assert "Verification: - focused Kanban tests passed" in text
+
+
+
+def test_kanban_completed_notification_skips_inline_heading_teaser_for_full_run_summary(tmp_path, monkeypatch):
+    db_path = tmp_path / "completed-inline-heading-teaser.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription(
+        summary="""Approved by follow-up fix review t_abc3a50f: ## Result
+Approved. The autonomous review/fix loop is verified.
+
+## Verification
+- focused Kanban tests passed
+"""
+    )
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    text = adapter.sent[0]["text"]
+    assert "Approved by follow-up fix review t_abc3a50f: ## Result" not in text
+    assert "Approved. The autonomous review/fix loop is verified." in text
+    assert "Verification: - focused Kanban tests passed" in text
+
+
+
+def test_kanban_completed_notification_keeps_multiline_markdown_mini_report(tmp_path, monkeypatch):
+    db_path = tmp_path / "completed-mini-report.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="notify once", assignee="worker")
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        # Simulate an event producer that already carries the full markdown
+        # mini-report in the event payload: the notifier should not collapse it
+        # to the first heading or first line.
+        kb._append_event(
+            conn,
+            tid,
+            "completed",
+            {
+                "summary": """## Result
+Shipped useful Kanban completion notifications.
+
+## Files changed
+- gateway/run.py
+- tests/gateway/test_kanban_notifier.py
+
+## Verification
+- targeted notifier tests pass
+"""
+            },
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    text = adapter.sent[0]["text"]
+    assert "Summary: ## Result" not in text
+    assert "Shipped useful Kanban completion notifications." in text
+    assert "Files changed: - gateway/run.py" in text
+    assert "tests/gateway/test_kanban_notifier.py" in text
+    assert "Verification: - targeted notifier tests pass" in text
 
 
 def test_kanban_db_path_is_test_isolated_from_real_home():

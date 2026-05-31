@@ -714,6 +714,12 @@ DEFAULT_CONFIG = {
         # plausible-looking output when a real path is blocked.  Costs ~80
         # tokens in the cached system prompt.  Set False to disable globally.
         "task_completion_guidance": True,
+        # Advisory long-action routing guidance.  When enabled, the system
+        # prompt nudges the agent to choose available background/durable routes
+        # for actions likely to exceed 2-3 minutes (terminal background,
+        # delegate_task, cronjob, or Kanban when those tools are loaded).  It is
+        # intentionally advisory, not automatic; set False for a leaner prompt.
+        "long_action_routing_guidance": True,
         # Local-environment toolchain probe — surfaces Python/pip/uv/PEP-668
         # state in the system prompt when something non-default is detected
         # (e.g. python3 has no pip module, pip→python version mismatch, PEP

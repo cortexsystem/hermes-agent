@@ -362,6 +362,29 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "to skip the brief running-to-blocked transition.")
     p_create.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    # --- review ---
+    p_review = sub.add_parser(
+        "review",
+        help="Create a background verifier card for a review-required task",
+        description=(
+            "Create a ready review task that independently inspects a "
+            "review-required worker handoff, verifies diff/tests/smoke "
+            "evidence, and only marks the original task done when verified."
+        ),
+    )
+    p_review.add_argument("task_id", help="Task id whose review-required handoff needs verification")
+    p_review.add_argument("--assignee", default=None,
+                          help="Verifier profile to assign (default: active profile)")
+    p_review.add_argument("--created-by", default=None,
+                          help="Author recorded on the review task/comment")
+    p_review.add_argument("--priority", type=int, default=0,
+                          help="Priority tiebreaker for the review task")
+    p_review.add_argument("--skill", action="append", default=[], dest="skills",
+                          help="Extra skill to force-load into the verifier (repeatable)")
+    p_review.add_argument("--idempotency-key", default=None,
+                          help="Dedup key (default: kanban-review:<task-id>)")
+    p_review.add_argument("--json", action="store_true", help="Emit JSON output")
+
     # --- swarm ---
     p_swarm = sub.add_parser(
         "swarm",
@@ -674,6 +697,24 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     )
     p_stats.add_argument("--json", action="store_true")
 
+    # --- digest ---
+    p_digest = sub.add_parser(
+        "digest",
+        help="Telegram-friendly board mini-report: done, blocked, running, decisions, next tasks",
+    )
+    p_digest.add_argument(
+        "--since",
+        default="24h",
+        help="Window for completed tasks (default: 24h; accepts 30s, 5m, 2h, 1d)",
+    )
+    p_digest.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="Max task bullets per section (default: 5)",
+    )
+    p_digest.add_argument("--json", action="store_true")
+
     # --- notify subscribe / list / remove ---
     p_nsub = sub.add_parser(
         "notify-subscribe",
@@ -932,6 +973,7 @@ def kanban_command(args: argparse.Namespace) -> int:
     handlers = {
         "init":     _cmd_init,
         "create":   _cmd_create,
+        "review":   _cmd_review,
         "swarm":    _cmd_swarm,
         "list":     _cmd_list,
         "ls":       _cmd_list,
@@ -957,6 +999,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "daemon":   _cmd_daemon,
         "watch":    _cmd_watch,
         "stats":    _cmd_stats,
+        "digest":   _cmd_digest,
         "log":      _cmd_log,
         "runs":     _cmd_runs,
         "heartbeat": _cmd_heartbeat,
@@ -1377,6 +1420,123 @@ def _cmd_create(args: argparse.Namespace) -> int:
             running, message = _check_dispatcher_presence()
             if not running and message:
                 print(f"\n⚠  {message}", file=sys.stderr)
+    return 0
+
+
+def _review_task_workspace(target: kb.Task) -> tuple[str, Optional[str]]:
+    """Choose a reviewer workspace that can inspect the target artifact.
+
+    Review cards should not mutate the original task state blindly, but they
+    do need to see the same checkout/diff. Persistent target workspaces are
+    reused as ``dir`` workspaces; scratch targets stay scratch.
+    """
+    if target.workspace_path and target.workspace_kind in {"dir", "worktree"}:
+        return "dir", target.workspace_path
+    return "scratch", None
+
+
+def _build_review_task_body(target: kb.Task) -> str:
+    """Return the verifier prompt body for ``hermes kanban review`` cards."""
+    workspace = target.workspace_path or "(no persistent workspace; inspect task comments/runs/logs)"
+    latest = ""
+    try:
+        with kb.connect_closing() as conn:
+            latest = kb.latest_summary(conn, target.id) or ""
+    except Exception:
+        latest = ""
+    latest_section = f"\nLatest worker summary:\n{latest}\n" if latest else ""
+    return f"""Goal: Independently review Kanban task {target.id} ({target.title!r}).
+
+Target task:
+- id: {target.id}
+- title: {target.title}
+- status: {target.status}
+- assignee: {target.assignee or '-'}
+- workspace: {target.workspace_kind} @ {workspace}
+{latest_section}
+Review protocol:
+1. Inspect the original task with `hermes kanban show {target.id} --json`, `hermes kanban runs {target.id}`, relevant comments, worker logs, and the workspace/diff.
+2. Do not trust the worker handoff blindly. Verify changed files, run focused tests, and perform any cheap smoke checks that materially increase confidence.
+3. If verification passes, add a comment to {target.id} with concrete evidence and perform safe marking of the original task done only when the evidence supports it (for example `hermes kanban complete {target.id} --summary ... --metadata ...`).
+4. If verification fails or evidence is incomplete, leave {target.id} blocked/running as appropriate and comment with the exact gap or requested fix. Do not mark it done.
+5. Complete this review task with the mini-report below.
+
+Required mini-report format:
+## Result
+## Files changed
+## Verification
+## Problems / caveats
+## Suggested next task
+"""
+
+
+def create_review_task_for_target(
+    conn,
+    target: kb.Task,
+    *,
+    assignee: str,
+    author: str,
+    priority: int = 0,
+    skills: Optional[list[str]] = None,
+    idempotency_key: Optional[str] = None,
+) -> kb.Task:
+    """Create (or return) the idempotent verifier task for a target handoff."""
+    ws_kind, ws_path = _review_task_workspace(target)
+    review_skills = ["requesting-code-review"]
+    for skill in skills or []:
+        if skill not in review_skills:
+            review_skills.append(skill)
+    review_id = kb.create_task(
+        conn,
+        title=f"Review {target.id}: {target.title}",
+        body=_build_review_task_body(target),
+        assignee=assignee,
+        created_by=author,
+        workspace_kind=ws_kind,
+        workspace_path=ws_path,
+        tenant=target.tenant,
+        priority=priority,
+        idempotency_key=idempotency_key or f"kanban-review:{target.id}",
+        skills=review_skills,
+    )
+    review_task = kb.get_task(conn, review_id)
+    if review_task is None:
+        raise RuntimeError(f"created review task {review_id} but could not reload it")
+    existing_comments = kb.list_comments(conn, target.id)
+    marker = f"background review task created: {review_id}"
+    if not any(str(c.body or "").strip() == marker for c in existing_comments):
+        kb.add_comment(conn, target.id, author, marker)
+    return review_task
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    author = getattr(args, "created_by", None) or _profile_author()
+    assignee = getattr(args, "assignee", None) or _profile_author()
+    target_id = args.task_id
+    idempotency_key = getattr(args, "idempotency_key", None) or f"kanban-review:{target_id}"
+
+    with kb.connect_closing() as conn:
+        target = kb.get_task(conn, target_id)
+        if not target:
+            print(f"no such task: {target_id}", file=sys.stderr)
+            return 1
+        review_task = create_review_task_for_target(
+            conn,
+            target,
+            assignee=assignee,
+            author=author,
+            priority=getattr(args, "priority", 0),
+            skills=getattr(args, "skills", None) or [],
+            idempotency_key=idempotency_key,
+        )
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "target_task_id": target.id,
+            "review_task": _task_to_dict(review_task),
+        }, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Created review task {review_task.id} for {target.id}  (assignee={review_task.assignee or '-'})")
+    print("Verifier must collect evidence before marking the original task done.")
     return 0
 
 
@@ -2426,6 +2586,122 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     age = stats["oldest_ready_age_seconds"]
     if age is not None:
         print(f"\nOldest ready task age: {int(age)}s")
+    return 0
+
+
+def _digest_task_dict(task: kb.Task) -> dict[str, Any]:
+    return {
+        "id": task.id,
+        "title": task.title,
+        "assignee": task.assignee,
+        "status": task.status,
+        "priority": task.priority,
+        "created_at": task.created_at,
+        "started_at": task.started_at,
+        "completed_at": task.completed_at,
+    }
+
+
+def _digest_task_line(task: kb.Task, icon: str) -> str:
+    bits = [task.id]
+    if task.assignee:
+        bits.append(task.assignee)
+    return f"  - {icon} {task.title} ({', '.join(bits)})"
+
+
+def _task_needs_decision(task: kb.Task, comments: list[kb.Comment]) -> bool:
+    haystack = "\n".join(
+        str(part or "")
+        for part in [task.title, task.body, task.result, *(c.body for c in comments)]
+    ).lower()
+    markers = (
+        "decision",
+        "decide",
+        "choose",
+        "which ",
+        "needs input",
+        "need input",
+        "human input",
+        "review-required",
+    )
+    return any(marker in haystack for marker in markers)
+
+
+def _cmd_digest(args: argparse.Namespace) -> int:
+    since_seconds = _parse_duration(getattr(args, "since", "24h"))
+    if since_seconds is None or since_seconds <= 0:
+        print("kanban digest: --since must be a positive duration", file=sys.stderr)
+        return 2
+    limit = max(1, int(getattr(args, "limit", 5) or 5))
+    now = int(time.time())
+    cutoff = now - since_seconds
+
+    with kb.connect_closing() as conn:
+        kb.recompute_ready(conn)
+        stats = kb.board_stats(conn)
+        tasks = kb.list_tasks(conn, include_archived=False)
+        comments_by_task = {
+            task.id: kb.list_comments(conn, task.id)
+            for task in tasks
+            if task.status == "blocked"
+        }
+
+    done_since = sorted(
+        (
+            task for task in tasks
+            if task.status == "done" and task.completed_at is not None and task.completed_at >= cutoff
+        ),
+        key=lambda task: task.completed_at or 0,
+        reverse=True,
+    )
+    blocked = [task for task in tasks if task.status == "blocked"]
+    running = [task for task in tasks if task.status == "running"]
+    decision_needed = [
+        task for task in blocked
+        if _task_needs_decision(task, comments_by_task.get(task.id, []))
+    ]
+    suggested_next = [task for task in tasks if task.status == "ready"]
+
+    payload = {
+        "board": kb.get_current_board(),
+        "since": getattr(args, "since", "24h"),
+        "since_seconds": since_seconds,
+        "generated_at": now,
+        "counts": {
+            "done_since": len(done_since),
+            "blocked": len(blocked),
+            "running": len(running),
+            "decision_needed": len(decision_needed),
+            "suggested_next": len(suggested_next),
+        },
+        "by_status": stats.get("by_status", {}),
+        "done_since": [_digest_task_dict(task) for task in done_since[:limit]],
+        "blocked": [_digest_task_dict(task) for task in blocked[:limit]],
+        "running": [_digest_task_dict(task) for task in running[:limit]],
+        "decision_needed": [_digest_task_dict(task) for task in decision_needed[:limit]],
+        "suggested_next": [_digest_task_dict(task) for task in suggested_next[:limit]],
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    def _print_section(title: str, items: list[kb.Task], icon: str) -> None:
+        print(f"- {title}: {len(items)}")
+        for task in items[:limit]:
+            print(_digest_task_line(task, icon))
+        if len(items) > limit:
+            print(f"  - … +{len(items) - limit} more")
+
+    board = payload["board"]
+    print(f"## Kanban digest ({board})")
+    print(f"Since: {payload['since']}")
+    print()
+    _print_section(f"Done since {payload['since']}", done_since, "✓")
+    _print_section("Blocked", blocked, "⊘")
+    _print_section("Running", running, "●")
+    _print_section("Decision-needed", decision_needed, "?")
+    _print_section("Suggested next tasks", suggested_next, "▶")
     return 0
 
 

@@ -196,6 +196,49 @@ def test_show_explicit_task_id(worker_env):
     assert d["task"]["id"] == other
 
 
+def test_create_inherits_notify_subscriptions_from_parent(worker_env):
+    """Child tasks should keep notifying the origin subscribed to their parent."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    conn = kb.connect()
+    try:
+        kb.add_notify_sub(
+            conn,
+            task_id=worker_env,
+            platform="telegram",
+            chat_id="-10042",
+            thread_id="7",
+            user_id="user-1",
+            notifier_profile="default",
+        )
+    finally:
+        conn.close()
+
+    out = kt._handle_create({
+        "title": "notify child",
+        "assignee": "peer",
+        "parents": [worker_env],
+    })
+    child_id = json.loads(out)["task_id"]
+
+    conn = kb.connect()
+    try:
+        subs = kb.list_notify_subs(conn, task_id=child_id)
+    finally:
+        conn.close()
+
+    assert len(subs) == 1
+    sub = subs[0]
+    assert sub["task_id"] == child_id
+    assert sub["platform"] == "telegram"
+    assert sub["chat_id"] == "-10042"
+    assert sub["thread_id"] == "7"
+    assert sub["user_id"] == "user-1"
+    assert sub["notifier_profile"] == "default"
+    assert sub["last_event_id"] == 0
+
+
 def test_list_filters_tasks(monkeypatch, worker_env):
     """kanban_list gives orchestrators filtered board discovery."""
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)

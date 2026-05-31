@@ -1204,6 +1204,13 @@ def init_agent(
     # targets.
     agent._task_completion_guidance = bool(_agent_section.get("task_completion_guidance", True))
 
+    # Advisory long-action routing guidance toggle.  Default True.  The
+    # prompt block is tool-aware and only appears when a loaded routing
+    # surface can actually background or durably route work.
+    agent._long_action_routing_guidance = bool(
+        _agent_section.get("long_action_routing_guidance", True)
+    )
+
     # Local Python toolchain probe toggle.  Default True.  When False,
     # the probe is skipped entirely (no subprocess calls, no system-prompt
     # line).  Useful for users on exotic setups where the probe heuristics

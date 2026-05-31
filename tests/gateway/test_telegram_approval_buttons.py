@@ -1,7 +1,9 @@
 """Tests for Telegram inline keyboard approval buttons."""
 
+import json
 import os
 import sys
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +50,7 @@ _ensure_telegram_mock()
 
 from gateway.platforms.telegram import TelegramAdapter
 from gateway.config import Platform, PlatformConfig
+from hermes_cli import kanban_db as kb
 
 
 def _make_adapter(extra=None):
@@ -72,6 +75,19 @@ class _AuthRunner:
     def _is_user_authorized(self, source):
         self.last_source = source
         return self.authorized
+
+
+class _KanbanTokenRunner(_AuthRunner):
+    def __init__(self, payload):
+        super().__init__(authorized=True)
+        self.payload = payload
+
+    def resolve_kanban_callback_token(self, token, *, chat_id=None, thread_id=None):
+        if token != "tok" or str(chat_id or "") != str(self.payload.get("chat_id") or ""):
+            return None
+        if str(thread_id or "") != str(self.payload.get("thread_id") or ""):
+            return None
+        return dict(self.payload)
 
 
 # ===========================================================================
@@ -232,11 +248,691 @@ class TestTelegramExecApproval:
         kwargs = adapter._bot.send_message.call_args[1]
         assert "..." in kwargs["text"]
         assert len(kwargs["text"]) < 5000
+
+
+# ===========================================================================
+# send() — metadata-driven inline keyboards
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_send_attaches_metadata_inline_keyboard():
+    adapter = _make_adapter()
+
+    await adapter.send(
+        "12345",
+        "Kanban blocked",
+        metadata={
+            "telegram_inline_keyboard": [[
+                {"text": "Retry", "callback_data": "kb:r:default:t_12345678"},
+            ]],
+        },
+    )
+
+    kwargs = adapter._bot.send_message.call_args.kwargs
+    assert kwargs["reply_markup"] is not None
+
+
+# ===========================================================================
 # _handle_callback_query — approval button clicks
 # ===========================================================================
 
 class TestTelegramApprovalCallback:
     """Test the approval callback handling in _handle_callback_query."""
+
+    @pytest.mark.asyncio
+    async def test_kanban_retry_callback_unblocks_task(self, tmp_path, monkeypatch, caplog):
+        db_path = tmp_path / "kanban-callback.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Needs retry", assignee="worker")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="try again")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "r",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        caplog.set_level(logging.INFO, logger="gateway.platforms.telegram")
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            assert kb.get_task(conn, tid).status == "ready"
+        finally:
+            conn.close()
+        query.answer.assert_called_once()
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        assert sent["chat_id"] == 12345
+        assert sent["text"].startswith("↻ Kanban retry queued: Needs retry")
+        assert tid in sent["text"]
+        assert "Kanban callback action=r" in caplog.text
+        assert f"task={tid}" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_kanban_archive_callback_sends_visible_confirmation(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-archive-callback.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Finished task", assignee="worker")
+            kb.complete_task(conn, tid, summary="done")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "a",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "999",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "supergroup"
+        query.message.message_thread_id = 999
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            assert kb.get_task(conn, tid).status == "archived"
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Archived.")
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        assert sent["chat_id"] == 12345
+        assert sent["message_thread_id"] == 999
+        assert sent["text"].startswith("🗄️ Kanban archived: Finished task")
+        assert tid in sent["text"]
+
+    @pytest.mark.asyncio
+    async def test_kanban_handle_automatically_callback_creates_review_task(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-auto-review.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(
+                conn,
+                title="Needs review",
+                assignee="worker",
+                workspace_kind="dir",
+                workspace_path=str(tmp_path),
+            )
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="review-required: inspect")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "h",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": True,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.status == "blocked"
+            comments = kb.list_comments(conn, tid)
+            review_comment = next(c.body for c in comments if "background review task created:" in c.body)
+            review_id = review_comment.rsplit(":", 1)[1].strip()
+            review_task = kb.get_task(conn, review_id)
+            assert review_task is not None
+            assert review_task.title.startswith(f"Review {tid}:")
+            assert review_task.assignee == "reviewer"
+            assert review_task.workspace_kind == "dir"
+            assert review_task.workspace_path == str(tmp_path)
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Review & fix queued.")
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        assert sent["chat_id"] == 12345
+        assert sent["text"].startswith("🤖 Kanban review queued:")
+        assert tid in sent["text"]
+
+    @pytest.mark.asyncio
+    async def test_kanban_handle_automatically_requires_review_required_token(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-auto-review-scope.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Needs input", assignee="worker")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="needs API key")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "h",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            comments = kb.list_comments(conn, tid)
+            assert not any("background review task created:" in c.body for c in comments)
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Review & fix only applies to review-required tasks.")
+
+    @pytest.mark.asyncio
+    async def test_kanban_approve_done_callback_sends_visible_confirmation(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-approve-visible.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Needs review", assignee="worker")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="review-required: inspect")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "d",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": True,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            assert kb.get_task(conn, tid).status == "done"
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Approved done.")
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        assert sent["chat_id"] == 12345
+        assert sent["text"].startswith("✅ Kanban approved done: Needs review")
+        assert tid in sent["text"]
+
+    @pytest.mark.asyncio
+    async def test_kanban_summary_callback_sends_cockpit_card_with_worker_report(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-summary-callback.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            parent_id = kb.create_task(conn, title="Original request", assignee="planner")
+            kb.complete_task(conn, parent_id, summary="planner handoff ready")
+            tid = kb.create_task(conn, title="Improve Telegram summary", assignee="builder", parents=[parent_id])
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.add_comment(
+                conn,
+                tid,
+                "builder",
+                "review-required handoff:\n"
+                "## Result\nBuilt compact Telegram cockpit card.\n"
+                "## Files changed\n- gateway/platforms/telegram.py\n"
+                "## Verification\npytest tests/gateway/test_telegram_approval_buttons.py -q\n"
+                "## Caveats\nNeeds human review before merge.",
+            )
+            kb.block_task(conn, tid, reason="review-required: inspect richer summary UX")
+            child_id = kb.create_task(conn, title="Review summary UX", assignee="reviewer", parents=[tid])
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "s",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": True,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        adapter._bot.send_message.assert_called_once()
+        sent = adapter._bot.send_message.call_args.kwargs
+        text = sent["text"]
+        assert text.startswith("📋 Kanban cockpit")
+        assert f"Improve Telegram summary ({tid})" in text
+        assert "Status: blocked" in text
+        assert "Assignee: builder" in text
+        assert "Result: Built compact Telegram cockpit card." in text
+        assert "Files changed:" in text
+        assert "gateway/platforms/telegram.py" in text
+        assert "Verification: pytest tests/gateway/test_telegram_approval_buttons.py -q" in text
+        assert "Caveats: Needs human review before merge." in text
+        assert f"Parents: Original request ({parent_id}, done)" in text
+        assert f"Children: Review summary UX ({child_id}, todo)" in text
+        assert "Next: Hermes can handle this: tap Review & fix to queue an independent verifier/fix loop, or Approve only if you accept it as final." in text
+        assert len(text) <= 3500
+        query.answer.assert_called_once_with(text="Summary sent.")
+
+    @pytest.mark.asyncio
+    async def test_kanban_summary_callback_formats_fenced_json_review_handoff(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-summary-fenced-json.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Fix Telegram details", assignee="builder")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            long_tests_run = [
+                (
+                    "python -m pytest tests/gateway/test_telegram_approval_buttons.py::"
+                    f"TestTelegramApprovalCallback::test_real_long_handoff_case_{idx} -q -o addopts="
+                )
+                for idx in range(16)
+            ]
+            long_tests_run.append(
+                "smoke kb:s callback against t_110c8f49 -> returned Summary sent and captured Telegram text"
+            )
+            handoff = {
+                "changed_files": [
+                    "gateway/platforms/telegram.py",
+                    "tests/gateway/test_telegram_approval_buttons.py",
+                ],
+                "tests_run": long_tests_run,
+                "result": (
+                    "Formatted fenced JSON review handoff comments into a cockpit mini-report. "
+                    "Previous smoke still exposed embedded ```json fences from JSON string values."
+                ),
+                "caveats": [
+                    "Needs human review before merge.",
+                    "Real t_110c8f49 handoff had long tests_run entries before caveats.",
+                ],
+                "suggested_next_action": "Restart the Telegram gateway after approval.",
+            }
+            kb.add_comment(
+                conn,
+                tid,
+                "builder",
+                "review-required handoff:\n```json\n" + json.dumps(handoff, indent=2) + "\n```",
+            )
+            kb.block_task(conn, tid, reason="review-required: fenced JSON handoff formatting")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "s",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": True,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        assert adapter._bot is not None
+        adapter._bot.send_message.assert_called_once()
+        text = adapter._bot.send_message.call_args.kwargs["text"]
+        assert "```" not in text
+        assert "review-required handoff" not in text
+        assert "Result: Formatted fenced JSON review handoff comments into a cockpit mini-report." in text
+        assert "Files changed:" in text
+        assert "gateway/platforms/telegram.py" in text
+        assert "tests/gateway/test_telegram_approval_buttons.py" in text
+        assert "Verification: python -m pytest tests/gateway/test_telegram_approval_buttons.py::" in text
+        assert "Caveats: Needs human review before merge." in text
+        assert "Suggested next action: Restart the Telegram gateway after approval." in text
+        assert "Next: Hermes can handle this: tap Review & fix to queue an independent verifier/fix loop, or Approve only if you accept it as final." in text
+        query.answer.assert_called_once_with(text="Summary sent.")
+
+    @pytest.mark.asyncio
+    async def test_kanban_summary_callback_surfaces_metadata_evidence(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-summary-metadata.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Ship tested change", assignee="builder")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.complete_task(
+                conn,
+                tid,
+                summary="## Result\nFeature shipped.\n\n## Caveats\nNo known caveats.",
+                metadata={
+                    "changed_files": ["gateway/platforms/telegram.py", "tests/gateway/test_telegram_approval_buttons.py"],
+                    "tests_run": 2,
+                    "tests_passed": 2,
+                    "verification": ["pytest tests/gateway/test_telegram_approval_buttons.py -q"],
+                },
+            )
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "v",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        text = adapter._bot.send_message.call_args.kwargs["text"]
+        assert "Changed files:" in text
+        assert "gateway/platforms/telegram.py" in text
+        assert "tests/gateway/test_telegram_approval_buttons.py" in text
+        assert "Verification:" in text
+        assert "2/2 tests passed" in text
+        assert "pytest tests/gateway/test_telegram_approval_buttons.py -q" in text
+        assert "Next: archive if this card is no longer relevant to the active board." in text
+
+    @pytest.mark.asyncio
+    async def test_kanban_summary_callback_skips_heading_only_run_summary_for_task_result(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-heading-only-summary.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Review useful summary UX", assignee="reviewer")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.complete_task(
+                conn,
+                tid,
+                summary="## Result",
+                result=(
+                    "## Result\n"
+                    "Fixed the Show summary callback fallback.\n\n"
+                    "## Files changed\n"
+                    "- gateway/platforms/telegram.py\n\n"
+                    "## Verification\n"
+                    "pytest tests/gateway/test_telegram_approval_buttons.py -q\n\n"
+                    "## Problems\n"
+                    "None.\n\n"
+                    "## Suggested next task\n"
+                    "Restart the Telegram gateway."
+                ),
+            )
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "v",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        text = adapter._bot.send_message.call_args.kwargs["text"]
+        assert "Summary: ## Result" not in text
+        assert "Fixed the Show summary callback fallback." in text
+        assert "Files changed:" in text
+        assert "gateway/platforms/telegram.py" in text
+        assert "Verification:" in text
+        assert "pytest tests/gateway/test_telegram_approval_buttons.py -q" in text
+        assert "Suggested next task:" in text
+        assert "Restart the Telegram gateway." in text
+        query.answer.assert_called_once_with(text="Summary sent.")
+
+    @pytest.mark.asyncio
+    async def test_kanban_approve_done_requires_review_required_token(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-approve-scope.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Needs input", assignee="worker")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="needs a decision")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "d",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": False,
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.status == "blocked"
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Approve done only applies to review-required tasks.")
+
+    @pytest.mark.asyncio
+    async def test_kanban_approve_done_rejects_stale_review_token_after_reblock(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "kanban-approve-stale-state.db"
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+        kb.init_db()
+        conn = kb.connect()
+        try:
+            tid = kb.create_task(conn, title="Needs review then input", assignee="worker")
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test")
+            kb.block_task(conn, tid, reason="review-required: inspect")
+            old_block = [ev for ev in kb.list_events(conn, tid) if ev.kind == "blocked"][-1]
+            assert old_block.payload["reason"] == "review-required: inspect"
+            kb.unblock_task(conn, tid)
+            kb.claim_task(conn, tid, ttl_seconds=60, claimer="test-2")
+            kb.block_task(conn, tid, reason="need API key")
+        finally:
+            conn.close()
+
+        adapter = _make_adapter()
+        runner = _KanbanTokenRunner({
+            "action": "d",
+            "board": "default",
+            "task_id": tid,
+            "chat_id": "12345",
+            "thread_id": "",
+            "review_required": True,
+            "blocked_event_id": old_block.id,
+            "blocked_run_id": old_block.run_id,
+            "blocked_reason": "review-required: inspect",
+        })
+        adapter._message_handler = runner._handle_message
+        query = AsyncMock()
+        query.data = "kb:tok"
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = "12345"
+        query.from_user.first_name = "Norbert"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False):
+            await adapter._handle_callback_query(update, MagicMock())
+
+        conn = kb.connect()
+        try:
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.status == "blocked"
+            latest_block = [ev for ev in kb.list_events(conn, tid) if ev.kind == "blocked"][-1]
+            assert latest_block.payload["reason"] == "need API key"
+        finally:
+            conn.close()
+        query.answer.assert_called_once_with(text="Kanban action is stale; request a fresh notification.")
+        adapter._bot.send_message.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_resolves_approval_on_click(self):

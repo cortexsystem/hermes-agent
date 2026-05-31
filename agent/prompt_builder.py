@@ -297,6 +297,52 @@ TASK_COMPLETION_GUIDANCE = (
     "is always better than inventing a result."
 )
 
+
+def build_long_action_routing_guidance(
+    valid_tool_names: set[str] | list[str] | tuple[str, ...] | None,
+) -> str:
+    """Return advisory routing guidance for work likely to exceed a few minutes.
+
+    The block is intentionally tool-aware: only mention routing surfaces the
+    current agent can actually use, otherwise the system prompt teaches an
+    impossible workflow.  It is advisory rather than automatic so Hermes does
+    not surprise users by moving work out of the current turn when they asked
+    for an immediate inline answer.
+    """
+    tools = set(valid_tool_names or ())
+    routes: list[str] = []
+
+    if "terminal" in tools and "process" in tools:
+        routes.append(
+            "terminal(background=True, notify_on_complete=True) for bounded shell "
+            "commands such as long tests, builds, installs, encodes, or batch jobs"
+        )
+    if "delegate_task" in tools:
+        routes.append(
+            "delegate_task for short reasoning-heavy subtasks that must finish "
+            "before this turn can complete"
+        )
+    if "cronjob" in tools:
+        routes.append("cronjob for scheduled, recurring, or durable future runs")
+    if "kanban_create" in tools:
+        routes.append(
+            "kanban_create for durable multi-agent follow-up work that should outlive the current session"
+        )
+
+    if not routes:
+        return ""
+
+    route_text = "; ".join(routes)
+    return (
+        "# Long-running work routing\n"
+        "Advisory policy: when an action is likely to take more than 2-3 minutes, "
+        "prefer a background or durable route so the user's main chat stays free. "
+        f"Use available options as appropriate: {route_text}. "
+        "Do not auto-background work when the user explicitly asked to stay inline, "
+        "when the scope is ambiguous, or before a risky/destructive action has been confirmed. "
+        "Tell the user which route you chose and why."
+    )
+
 # OpenAI GPT/Codex-specific execution guidance.  Addresses known failure modes
 # where GPT models abandon work on partial results, skip prerequisite lookups,
 # hallucinate instead of using tools, and declare "done" without verification.

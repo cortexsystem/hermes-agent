@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import sys
 import signal
@@ -225,6 +226,152 @@ def _redact_gateway_user_facing_secrets(text: str) -> str:
     for pattern in _GATEWAY_SECRET_PATTERNS:
         redacted = pattern.sub(lambda m: (m.group(1) if m.lastindex else "") + "[REDACTED]", redacted)
     return redacted
+
+
+_KANBAN_MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_KANBAN_INLINE_HEADING_TEASER_RE = re.compile(r"^.*?:\s*#{1,6}\s+(.+?)\s*#*\s*$")
+
+
+def _kanban_summary_is_heading_only(text: str) -> bool:
+    """Return True when text has no useful content beyond markdown headings."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    return bool(lines) and all(_KANBAN_MARKDOWN_HEADING_RE.match(line) for line in lines)
+
+
+def _clean_kanban_markdown_summary(text: str, *, max_chars: int = 900) -> str:
+    """Render a Kanban markdown mini-report as a compact notification body.
+
+    Completion handoffs commonly use sections like ``## Result`` and
+    ``## Verification``. Telegram notifications should surface the section
+    content, not the bare markdown heading, and should remain short enough to
+    be read at a glance.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+
+    # Comments often prefix JSON/markdown handoffs with a prose marker; it is
+    # useful in the comment thread but noisy in a one-screen notification.
+    raw = re.sub(r"(?is)^\s*review-required\s+handoff\s*:\s*", "", raw).strip()
+
+    # Completion events intentionally store only the first line of the full run
+    # summary. For review approvals that first line can be a teaser such as
+    # ``Approved by follow-up fix review t_x: ## Result``. Treat that as a
+    # markdown heading, so a one-line teaser is ignored and a full run summary
+    # renders the actual Result/Verification content instead of the raw teaser.
+    raw_lines = raw.splitlines()
+    if raw_lines:
+        inline_heading = _KANBAN_INLINE_HEADING_TEASER_RE.match(raw_lines[0].strip())
+        if inline_heading:
+            heading_label = re.sub(r"\s+", " ", inline_heading.group(1).strip()).rstrip(":")
+            raw_lines[0] = f"## {heading_label}"
+            raw = "\n".join(raw_lines).strip()
+
+    if not raw or _kanban_summary_is_heading_only(raw):
+        return ""
+
+    rendered: list[str] = []
+    current_label: Optional[str] = None
+    current_content: list[str] = []
+
+    def _squash(line: str) -> str:
+        return re.sub(r"\s+", " ", line.strip())
+
+    def _flush() -> None:
+        nonlocal current_label, current_content
+        if current_content:
+            content = " ".join(_squash(line) for line in current_content if line.strip())
+            if content:
+                if current_label:
+                    rendered.append(f"{current_label}: {content}")
+                else:
+                    rendered.append(content)
+        current_label = None
+        current_content = []
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        heading = _KANBAN_MARKDOWN_HEADING_RE.match(line)
+        if heading:
+            _flush()
+            current_label = _squash(heading.group(1)).rstrip(":")
+            continue
+        current_content.append(line)
+    _flush()
+
+    if not rendered:
+        return ""
+    compact = "\n".join(rendered)
+    if len(compact) > max_chars:
+        compact = compact[: max_chars - 1].rstrip() + "…"
+    return compact
+
+
+def _kanban_compact_notification_title(task: Any, *, max_chars: int = 120) -> str:
+    """Return a concise title for Kanban terminal notifications.
+
+    Auto review/fix loops can create titles that recursively embed every prior
+    task title, e.g. ``Review t_c: FIX t_b: FIX t_a: Original goal``. That is
+    useful in the board, but noisy in Telegram. Notifications only need the
+    terminal card identity plus any non-chain title.
+    """
+    raw = str(getattr(task, "title", "") if task else "").strip()
+    if not raw:
+        raw = str(getattr(task, "id", "") if task else "").strip()
+    if not raw:
+        return ""
+
+    review = re.match(r"^(Review\s+t_[0-9a-f]+)\b", raw, flags=re.IGNORECASE)
+    if review:
+        return review.group(1)
+
+    fix = re.match(r"^(FIX\s+t_[0-9a-f]+)\b", raw, flags=re.IGNORECASE)
+    if fix:
+        return fix.group(1)
+
+    return raw[:max_chars]
+
+
+
+def _kanban_completion_handoff_text(
+    *,
+    event_payload: Optional[dict],
+    task: Any,
+    runs: list[Any],
+    comments: list[Any],
+    run_id: Optional[int] = None,
+) -> str:
+    """Choose the best concise handoff for a completed Kanban notification."""
+    candidates: list[str] = []
+    if event_payload and event_payload.get("summary"):
+        candidates.append(str(event_payload["summary"]))
+    if task is not None and getattr(task, "result", None):
+        candidates.append(str(task.result))
+    for comment in reversed(comments or []):
+        body = str(getattr(comment, "body", "") or "")
+        if body:
+            candidates.append(body)
+            break
+    if runs:
+        matching_run = None
+        if run_id is not None:
+            matching_run = next((r for r in runs if getattr(r, "id", None) == run_id), None)
+        ordered_runs = ([matching_run] if matching_run else []) + [
+            r for r in reversed(runs) if matching_run is None or getattr(r, "id", None) != getattr(matching_run, "id", None)
+        ]
+        for run in ordered_runs:
+            summary = str(getattr(run, "summary", "") or "")
+            if summary:
+                candidates.append(summary)
+                break
+
+    for candidate in candidates:
+        cleaned = _clean_kanban_markdown_summary(candidate)
+        if cleaned:
+            return cleaned
+    return ""
 
 
 def _gateway_provider_error_reply(text: str) -> str:
@@ -4911,6 +5058,104 @@ class GatewayRunner:
         except Exception:
             return "default"
 
+    def _issue_kanban_callback_token(self, payload: dict[str, Any]) -> str:
+        """Store a compact, unguessable Telegram callback token.
+
+        Telegram callback_data is limited to 64 bytes. Rather than squeezing a
+        forgeable ``action:board:task`` tuple into that field (and silently
+        dropping board identity when it is too long), keep the authority-bearing
+        payload server-side and send only an opaque token.
+        """
+        tokens: dict[str, dict[str, Any]] = getattr(self, "_kanban_callback_tokens", {})
+        # Best-effort pruning: callback buttons are operational controls, not
+        # durable links. If the gateway restarts or the token ages out, the user
+        # can ask for a fresh summary/notification.
+        now = time.time()
+        for token, entry in list(tokens.items()):
+            if now - float(entry.get("created_at", 0)) > 24 * 60 * 60:
+                tokens.pop(token, None)
+        token = secrets.token_urlsafe(12)
+        tokens[token] = {**payload, "created_at": now}
+        self._kanban_callback_tokens = tokens
+        return f"kb:{token}"
+
+    def resolve_kanban_callback_token(
+        self,
+        token: str,
+        *,
+        chat_id: Optional[str],
+        thread_id: Optional[str],
+    ) -> Optional[dict[str, Any]]:
+        """Resolve and scope-check a Telegram Kanban callback token."""
+        tokens: dict[str, dict[str, Any]] = getattr(self, "_kanban_callback_tokens", {})
+        payload = tokens.get(token)
+        if not payload:
+            return None
+        if time.time() - float(payload.get("created_at", 0)) > 24 * 60 * 60:
+            tokens.pop(token, None)
+            return None
+        if str(payload.get("chat_id") or "") != str(chat_id or ""):
+            return None
+        if str(payload.get("thread_id") or "") != str(thread_id or ""):
+            return None
+        return dict(payload)
+
+    def _kanban_action_keyboard(
+        self,
+        *,
+        kind: str,
+        task_id: str,
+        board: Optional[str],
+        chat_id: str,
+        thread_id: Optional[str] = None,
+        reason: str = "",
+        blocked_event_id: Optional[int] = None,
+        blocked_run_id: Optional[int] = None,
+    ) -> Optional[list[list[dict[str, str]]]]:
+        """Build Telegram inline action rows for Kanban notifications.
+
+        Keep the cockpit low-touch: primary buttons should either let Hermes
+        continue autonomously or request a meaningful human decision. Details
+        is secondary because the notification already includes the short
+        summary.
+        """
+        review_required = reason.strip().lower().startswith("review-required")
+        cb = lambda action: self._issue_kanban_callback_token({
+            "action": action,
+            "task_id": task_id,
+            "board": board,
+            "platform": "telegram",
+            "chat_id": str(chat_id),
+            "thread_id": str(thread_id or ""),
+            "review_required": review_required,
+            "blocked_reason": reason if kind == "blocked" else "",
+            "blocked_event_id": blocked_event_id if kind == "blocked" else None,
+            "blocked_run_id": blocked_run_id if kind == "blocked" else None,
+        })
+        if kind == "completed":
+            return [[
+                {"text": "Details", "callback_data": cb("s")},
+                {"text": "Archive", "callback_data": cb("a")},
+            ]]
+        if kind == "blocked":
+            if reason.strip().lower().startswith("review-required"):
+                return [[
+                    {"text": "Review & fix", "callback_data": cb("h")},
+                ], [
+                    {"text": "Details", "callback_data": cb("v")},
+                    {"text": "Approve", "callback_data": cb("d")},
+                ]]
+            return [[
+                {"text": "Details", "callback_data": cb("v")},
+                {"text": "Retry", "callback_data": cb("r")},
+            ]]
+        if kind in {"gave_up", "crashed", "timed_out"}:
+            return [[
+                {"text": "Details", "callback_data": cb("s")},
+                {"text": "Retry", "callback_data": cb("r")},
+            ]]
+        return None
+
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
 
@@ -5050,6 +5295,11 @@ class GatewayRunner:
                                 if not events:
                                     continue
                                 task = _kb.get_task(conn, sub["task_id"])
+                                runs = []
+                                comments = []
+                                if any(ev.kind == "completed" for ev in events):
+                                    runs = _kb.list_runs(conn, sub["task_id"])
+                                    comments = _kb.list_comments(conn, sub["task_id"])
                                 logger.debug(
                                     "kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                                     len(events), sub["task_id"], slug, old_cursor, cursor,
@@ -5060,6 +5310,8 @@ class GatewayRunner:
                                     "cursor": cursor,
                                     "events": events,
                                     "task": task,
+                                    "runs": runs,
+                                    "comments": comments,
                                     "board": slug,
                                 })
                         finally:
@@ -5095,7 +5347,7 @@ class GatewayRunner:
                             board_slug,
                         )
                         continue
-                    title = (task.title if task else sub["task_id"])[:120]
+                    title = _kanban_compact_notification_title(task) or sub["task_id"]
                     for ev in d["events"]:
                         kind = ev.kind
                         # Identity prefix: attribute terminal pings to the
@@ -5103,22 +5355,16 @@ class GatewayRunner:
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
                         tag = f"@{who} " if who else ""
+                        action_reason = ""
                         if kind == "completed":
-                            # Prefer the run's summary (the worker's
-                            # intentional human-facing handoff, carried
-                            # in the event payload), then fall back to
-                            # task.result for legacy rows written before
-                            # runs shipped.
-                            handoff = ""
-                            payload_summary = None
-                            if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
-                            if payload_summary:
-                                h = payload_summary.strip().splitlines()[0][:200]
-                                handoff = f"\n{h}"
-                            elif task and task.result:
-                                r = task.result.strip().splitlines()[0][:160]
-                                handoff = f"\n{r}"
+                            handoff_text = _kanban_completion_handoff_text(
+                                event_payload=ev.payload,
+                                task=task,
+                                runs=d.get("runs") or [],
+                                comments=d.get("comments") or [],
+                                run_id=getattr(ev, "run_id", None),
+                            )
+                            handoff = f"\n{handoff_text}" if handoff_text else ""
                             msg = (
                                 f"✔ {tag}Kanban {sub['task_id']} done"
                                 f" — {title}{handoff}"
@@ -5126,7 +5372,8 @@ class GatewayRunner:
                         elif kind == "blocked":
                             reason = ""
                             if ev.payload and ev.payload.get("reason"):
-                                reason = f": {str(ev.payload['reason'])[:160]}"
+                                action_reason = str(ev.payload['reason'])
+                                reason = f": {action_reason[:160]}"
                             msg = f"⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
                         elif kind == "gave_up":
                             err = ""
@@ -5154,6 +5401,19 @@ class GatewayRunner:
                         metadata: dict[str, Any] = {}
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
+                        if platform_str == "telegram":
+                            keyboard = self._kanban_action_keyboard(
+                                kind=kind,
+                                task_id=sub["task_id"],
+                                board=board_slug,
+                                chat_id=sub["chat_id"],
+                                thread_id=sub.get("thread_id") or "",
+                                reason=action_reason,
+                                blocked_event_id=ev.id if kind == "blocked" else None,
+                                blocked_run_id=ev.run_id if kind == "blocked" else None,
+                            )
+                            if keyboard:
+                                metadata["telegram_inline_keyboard"] = keyboard
                         sub_key = (
                             sub["task_id"], sub["platform"],
                             sub["chat_id"], sub.get("thread_id") or "",

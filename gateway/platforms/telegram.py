@@ -507,6 +507,36 @@ class TelegramAdapter(BasePlatformAdapter):
             return {}
         return {"disable_notification": True}
 
+    @staticmethod
+    def _metadata_reply_markup(metadata: Optional[Dict[str, Any]]) -> Optional[Any]:
+        """Build Telegram InlineKeyboardMarkup from metadata rows.
+
+        Gateway subsystems pass a platform-neutral-ish shape under
+        ``telegram_inline_keyboard`` so tests and non-Telegram adapters don't
+        need python-telegram-bot objects: ``[[{"text": ..., "callback_data": ...}]]``.
+        """
+        rows = (metadata or {}).get("telegram_inline_keyboard")
+        if not rows:
+            return None
+        try:
+            keyboard = []
+            for row in rows:
+                buttons = []
+                for button in row:
+                    text = str(button.get("text") or "")
+                    callback_data = str(button.get("callback_data") or "")
+                    if not text or not callback_data:
+                        continue
+                    buttons.append(InlineKeyboardButton(text, callback_data=callback_data))
+                if buttons:
+                    keyboard.append(buttons)
+            if not keyboard:
+                return None
+            return InlineKeyboardMarkup(keyboard)
+        except Exception:
+            logger.debug("[Telegram] Invalid telegram_inline_keyboard metadata", exc_info=True)
+            return None
+
     def _is_callback_user_authorized(
         self,
         user_id: str,
@@ -1874,7 +1904,7 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_id = self._metadata_thread_id(metadata)
             requested_thread_id = self._message_thread_id_for_send(thread_id)
             used_thread_fallback = False
-            
+            reply_markup = self._metadata_reply_markup(metadata)
             try:
                 from telegram.error import NetworkError as _NetErr
             except ImportError:
@@ -1946,6 +1976,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 **thread_kwargs,
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
+                                **({"reply_markup": reply_markup} if reply_markup is not None and i == 0 else {}),
                             )
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
@@ -1960,6 +1991,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     **thread_kwargs,
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
+                                    **({"reply_markup": reply_markup} if reply_markup is not None and i == 0 else {}),
                                 )
                             else:
                                 raise
@@ -3233,6 +3265,543 @@ class TelegramAdapter(BasePlatformAdapter):
                 query_thread_id=query_thread_id,
                 query_user_name=query_user_name,
             )
+            return
+
+        # --- Kanban notification action callbacks (kb:<opaque-token>) ---
+        if data.startswith("kb:"):
+            caller_id = str(getattr(query.from_user, "id", ""))
+            if not self._is_callback_user_authorized(
+                caller_id,
+                chat_id=query_chat_id,
+                chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_name=query_user_name,
+            ):
+                await query.answer(text="⛔ You are not authorized to use Kanban buttons.")
+                return
+            runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+            resolver = getattr(runner, "resolve_kanban_callback_token", None)
+            token = data.split(":", 1)[1] if ":" in data else ""
+            if not token or not callable(resolver):
+                return
+            resolved = resolver(
+                token,
+                chat_id=str(query_chat_id) if query_chat_id is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else "",
+            )
+            if not isinstance(resolved, dict):
+                await query.answer(text="Kanban action expired or not for this chat.")
+                return
+            payload: Dict[str, Any] = resolved
+            action = str(payload.get("action") or "")
+            task_id = str(payload.get("task_id") or "")
+            board = payload.get("board") or None
+            logger.info(
+                "Kanban callback action=%s task=%s board=%s received",
+                action or "?",
+                task_id or "?",
+                board or "default",
+            )
+
+            async def _send_kanban_confirmation(text: str) -> None:
+                if self._bot is None or query_chat_id is None:
+                    return
+                send_kwargs: Dict[str, Any] = {
+                    "chat_id": int(query_chat_id),
+                    "text": text[:3500],
+                }
+                if query_thread_id is not None:
+                    send_kwargs["message_thread_id"] = int(query_thread_id)
+                try:
+                    await self._bot.send_message(**send_kwargs)
+                except Exception as send_exc:
+                    logger.warning(
+                        "Telegram Kanban confirmation send failed for action=%s task=%s board=%s: %s",
+                        action or "?",
+                        task_id or "?",
+                        board or "default",
+                        send_exc,
+                        exc_info=True,
+                    )
+
+            def _short_title() -> str:
+                title = str(getattr(task, "title", "") or task_id).strip()
+                return title[:80] + ("…" if len(title) > 80 else "")
+
+            def _task_ref() -> str:
+                return f"{_short_title()} ({task_id})"
+
+            def _log_outcome(outcome: str) -> None:
+                logger.info(
+                    "Kanban callback action=%s task=%s board=%s outcome=%s",
+                    action or "?",
+                    task_id or "?",
+                    board or "default",
+                    outcome,
+                )
+            try:
+                from hermes_cli import kanban_db as _kb
+
+                conn = _kb.connect(board=board)
+                try:
+                    task = _kb.get_task(conn, task_id)
+                    if task is None:
+                        _log_outcome("not_found")
+                        await query.answer(text="Kanban task not found.")
+                        return
+
+                    def _latest_blocked_event() -> Optional[Any]:
+                        for event in reversed(_kb.list_events(conn, task_id)):
+                            if event.kind == "blocked":
+                                return event
+                        return None
+
+                    def _event_reason(event: Optional[Any]) -> str:
+                        payload = getattr(event, "payload", None)
+                        if isinstance(payload, dict):
+                            return str(payload.get("reason") or "")
+                        return ""
+
+                    def _is_review_required_reason(reason: str) -> bool:
+                        return reason.strip().lower().startswith("review-required")
+
+                    def _matches_current_blocked_state(*, require_review_required: bool) -> tuple[bool, str]:
+                        """Return whether this callback still targets the current block event."""
+                        if task.status != "blocked":
+                            return False, "not_blocked"
+                        current_block = _latest_blocked_event()
+                        if current_block is None:
+                            return False, "stale"
+                        current_reason = _event_reason(current_block)
+                        current_is_review = _is_review_required_reason(current_reason)
+                        expected_event_id = payload.get("blocked_event_id")
+                        expected_run_id = payload.get("blocked_run_id")
+                        expected_reason = str(payload.get("blocked_reason") or "")
+                        if expected_event_id is not None and int(expected_event_id) != int(current_block.id):
+                            return False, "stale"
+                        if expected_run_id is not None and int(expected_run_id) != int(current_block.run_id or 0):
+                            return False, "stale"
+                        if expected_reason and expected_reason != current_reason:
+                            return False, "stale"
+                        if require_review_required and not current_is_review:
+                            return False, "not_review_required"
+                        # Legacy tokens did not carry a block-event id. Avoid letting an old
+                        # non-review Retry act on a newer review-required human decision.
+                        if not payload.get("review_required") and current_is_review:
+                            return False, "stale"
+                        return True, "ok"
+
+                    async def _answer_stale_or_scope(reason: str, *, action_label: str) -> bool:
+                        """Answer the callback when a state/scope guard rejects it."""
+                        if reason == "ok":
+                            return False
+                        if reason == "stale":
+                            _log_outcome(f"{action_label}_stale")
+                            await query.answer(text="Kanban action is stale; request a fresh notification.")
+                        elif reason == "not_review_required":
+                            _log_outcome(f"{action_label}_not_review_required")
+                            await query.answer(text="Approve done only applies to review-required tasks.")
+                        else:
+                            _log_outcome(f"{action_label}_not_blocked")
+                            await query.answer(text="Approve done only applies to blocked review tasks.")
+                        return True
+
+                    if action in {"s", "v"}:
+                        def _strip_report_preamble(value: Any) -> str:
+                            text = str(value or "").strip()
+                            if text.lower().startswith("review-required handoff:"):
+                                text = text.split("\n", 1)[1].strip() if "\n" in text else ""
+                            return text
+
+                        def _is_heading_only_report(value: Any) -> bool:
+                            text = _strip_report_preamble(value)
+                            if not text:
+                                return True
+                            lines = [line.strip() for line in text.splitlines() if line.strip()]
+                            if not lines:
+                                return True
+                            return all(re.match(r"^#{1,6}\s+\S", line) for line in lines)
+
+                        def _sanitize_report_text(value: Any) -> str:
+                            text = str(value or "").strip()
+                            if not text:
+                                return ""
+                            return re.sub(r"`{3,}", "''", text)
+
+                        def _format_list_value(value: Any) -> str:
+                            if value is None:
+                                return ""
+                            if isinstance(value, list):
+                                return "; ".join(
+                                    item_text
+                                    for item in value
+                                    for item_text in [_sanitize_report_text(item)]
+                                    if item_text
+                                )
+                            return _sanitize_report_text(value)
+
+                        def _extract_fenced_json_report(text: str) -> Optional[dict]:
+                            match = re.search(r"(?is)^\s*```(?:json)?\s*(\{.*?\})\s*```\s*$", text.strip())
+                            if not match:
+                                return None
+                            try:
+                                loaded = json.loads(match.group(1))
+                            except Exception:
+                                return None
+                            return loaded if isinstance(loaded, dict) else None
+
+                        def _format_json_mini_report(data: dict) -> str:
+                            sections: List[str] = []
+                            result = _format_list_value(data.get("result") or data.get("summary"))
+                            if result:
+                                sections.append(f"Result: {result}")
+
+                            changed = _format_list_value(data.get("changed_files") or data.get("files_changed"))
+                            if changed:
+                                sections.append(f"Files changed: {changed}")
+
+                            verification = _format_list_value(
+                                data.get("verification")
+                                or data.get("tests_run")
+                                or data.get("tests")
+                                or data.get("commands")
+                            )
+                            if verification:
+                                sections.append(f"Verification: {verification}")
+
+                            caveats = _format_list_value(data.get("caveats") or data.get("problems"))
+                            if caveats:
+                                sections.append(f"Caveats: {caveats}")
+
+                            next_action = _format_list_value(
+                                data.get("suggested_next_action")
+                                or data.get("next_action")
+                                or data.get("suggested_next_task")
+                            )
+                            if next_action:
+                                sections.append(f"Suggested next action: {next_action}")
+                            return "\n\n".join(sections).strip()
+
+                        def _format_markdown_mini_report(value: Any) -> str:
+                            """Turn simple `## Heading` mini-reports into compact Telegram text."""
+                            text = _strip_report_preamble(value)
+                            if not text or _is_heading_only_report(text):
+                                return ""
+                            json_report = _extract_fenced_json_report(text)
+                            if json_report is not None:
+                                return _format_json_mini_report(json_report)
+                            text = re.sub(r"\n{3,}", "\n\n", text).strip()
+                            heading_re = re.compile(r"(?m)^#{1,6}\s+(.+?)\s*$")
+                            matches = list(heading_re.finditer(text))
+                            if not matches:
+                                return text
+
+                            sections: List[str] = []
+                            # Preserve useful prose before the first heading, if any.
+                            prefix = text[: matches[0].start()].strip()
+                            if prefix:
+                                sections.append(prefix)
+                            for idx, match in enumerate(matches):
+                                title = re.sub(r"\s+", " ", match.group(1)).strip().rstrip(":")
+                                start = match.end()
+                                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+                                body = text[start:end].strip()
+                                if not body:
+                                    continue
+                                body = re.sub(r"\n{3,}", "\n\n", body)
+                                if "\n" in body or body.startswith(("- ", "* ", "1. ")):
+                                    sections.append(f"{title}:\n{body}")
+                                else:
+                                    sections.append(f"{title}: {body}")
+                            return "\n\n".join(sections).strip()
+
+                        def _truncate_preserving_report_sections(text: str, *, max_chars: int) -> str:
+                            if len(text) <= max_chars:
+                                return text
+                            sections = text.split("\n\n")
+                            required_prefixes = ("Caveats:", "Suggested next action:")
+                            required = [s for s in sections if s.startswith(required_prefixes)]
+                            optional = [s for s in sections if not s.startswith(required_prefixes)]
+                            if not required:
+                                return text[: max_chars - 1].rstrip() + "…"
+
+                            required_text = "\n\n".join(required)
+                            if len(required_text) >= max_chars:
+                                return required_text[: max_chars - 1].rstrip() + "…"
+
+                            result: List[str] = []
+                            # Leave room for required sections and separators between all kept sections.
+                            reserved = len(required_text) + (2 if optional else 0)
+                            remaining = max_chars - reserved
+                            for section in optional:
+                                if remaining <= 1:
+                                    break
+                                separator_cost = 2 if result else 0
+                                budget = remaining - separator_cost
+                                if budget <= 1:
+                                    break
+                                if len(section) > budget:
+                                    result.append(section[: budget - 1].rstrip() + "…")
+                                    break
+                                result.append(section)
+                                remaining -= len(section) + separator_cost
+
+                            result.extend(required)
+                            truncated = "\n\n".join(result).strip()
+                            if len(truncated) > max_chars:
+                                return truncated[: max_chars - 1].rstrip() + "…"
+                            return truncated
+
+                        def _clean_block(value: Any, *, max_chars: int = 1200) -> str:
+                            text = _format_markdown_mini_report(value)
+                            if not text:
+                                return ""
+                            return _truncate_preserving_report_sections(text, max_chars=max_chars)
+
+                        def _one_line(value: Any, *, max_chars: int = 500) -> str:
+                            text = str(value or "").strip()
+                            if not text:
+                                return ""
+                            text = re.sub(r"\s+", " ", text)
+                            if len(text) > max_chars:
+                                text = text[: max_chars - 1].rstrip() + "…"
+                            return text
+
+                        def _format_task_refs(ids: List[str]) -> str:
+                            refs: List[str] = []
+                            for related_id in ids[:5]:
+                                related = _kb.get_task(conn, related_id)
+                                if related is None:
+                                    refs.append(related_id)
+                                    continue
+                                related_title = _one_line(related.title, max_chars=60) or related.id
+                                refs.append(f"{related_title} ({related.id}, {related.status})")
+                            if len(ids) > 5:
+                                refs.append(f"+{len(ids) - 5} more")
+                            return "; ".join(refs)
+
+                        def _format_metadata_evidence(metadata: Optional[dict]) -> List[str]:
+                            if not isinstance(metadata, dict):
+                                return []
+                            evidence: List[str] = []
+                            changed = metadata.get("changed_files") or metadata.get("files_changed")
+                            if isinstance(changed, str):
+                                changed_items = [changed]
+                            elif isinstance(changed, list):
+                                changed_items = [str(item) for item in changed if item]
+                            else:
+                                changed_items = []
+                            if changed_items:
+                                evidence.append("Changed files: " + ", ".join(changed_items[:6]))
+
+                            verification: List[str] = []
+                            tests_passed = metadata.get("tests_passed")
+                            tests_run = metadata.get("tests_run")
+                            if tests_run is not None or tests_passed is not None:
+                                if tests_run is not None and tests_passed is not None:
+                                    verification.append(f"{tests_passed}/{tests_run} tests passed")
+                                elif tests_run is not None:
+                                    verification.append(f"tests_run={tests_run}")
+                                else:
+                                    verification.append(f"tests_passed={tests_passed}")
+                            raw_verification = metadata.get("verification") or metadata.get("tests") or metadata.get("commands")
+                            if isinstance(raw_verification, str):
+                                verification.append(raw_verification)
+                            elif isinstance(raw_verification, list):
+                                verification.extend(str(item) for item in raw_verification if item)
+                            if verification:
+                                evidence.append("Verification: " + "; ".join(verification[:4]))
+                            diff_path = metadata.get("diff_path") or metadata.get("pr_url")
+                            if diff_path:
+                                evidence.append("Review artifact: " + str(diff_path))
+                            return evidence
+
+                        runs = _kb.list_runs(conn, task_id)
+                        completed = [r for r in runs if r.summary or r.error or r.metadata]
+                        latest = completed[-1] if completed else None
+                        comments = _kb.list_comments(conn, task_id)
+
+                        report = ""
+                        # Review-required workers put the rich mini-report in a
+                        # comment before blocking; prefer that over the one-line
+                        # block reason so Telegram's summary remains actionable.
+                        for comment in reversed(comments):
+                            body = str(comment.body or "")
+                            if "## " in body or body.lower().startswith("review-required handoff:"):
+                                report = _clean_block(body)
+                                if report:
+                                    break
+                        if not report and task.result:
+                            report = _clean_block(task.result)
+                        if not report and latest and latest.summary:
+                            report = _clean_block(latest.summary)
+                        if not report and latest and latest.error:
+                            report = "Problem: " + _one_line(latest.error)
+                        if not report and comments:
+                            for comment in reversed(comments):
+                                report = _clean_block(comment.body)
+                                if report:
+                                    break
+
+                        caveat = ""
+                        if latest and latest.error:
+                            caveat = "Problem: " + _one_line(latest.error)
+                        elif task.status == "blocked" and latest and latest.summary and not _is_heading_only_report(latest.summary):
+                            caveat = _one_line(latest.summary)
+                        elif comments:
+                            for comment in reversed(comments):
+                                body = str(comment.body or "")
+                                m = re.search(r"(?ims)^##\s*Caveats?\s*\n(.+?)(?=\n##\s|\Z)", body)
+                                if m:
+                                    caveat = _one_line(m.group(1), max_chars=400)
+                                    break
+
+                        if task.status == "blocked":
+                            if "review-required" in ((latest.summary if latest else "") or "").lower() or "review-required" in "\n".join(c.body for c in comments).lower():
+                                next_action = "Hermes can handle this: tap Review & fix to queue an independent verifier/fix loop, or Approve only if you accept it as final."
+                            else:
+                                next_action = "supply the missing input, then Retry to requeue."
+                        elif task.status == "done":
+                            next_action = "archive if this card is no longer relevant to the active board."
+                        elif task.status in {"ready", "todo"}:
+                            next_action = "wait for dependencies/dispatcher, or Retry only after transient issues."
+                        elif task.status == "running":
+                            next_action = "wait for the worker, then show summary again."
+                        else:
+                            next_action = "no action needed unless this card should be reopened or archived."
+
+                        lines: List[str] = [
+                            "📋 Kanban cockpit",
+                            f"{task.title} ({task.id})",
+                            f"Status: {task.status}",
+                            f"Assignee: {task.assignee or 'unassigned'}",
+                        ]
+                        if report:
+                            lines.extend(["", report])
+                        else:
+                            lines.extend(["", "No worker summary yet."])
+                        metadata_lines = _format_metadata_evidence(latest.metadata if latest else None)
+                        if metadata_lines:
+                            lines.extend(["", *metadata_lines])
+                        if caveat and caveat not in report:
+                            lines.extend(["", f"Caveat: {caveat}"])
+
+                        parents = _kb.parent_ids(conn, task_id)
+                        children = _kb.child_ids(conn, task_id)
+                        if parents or children:
+                            lines.append("")
+                            if parents:
+                                lines.append("Parents: " + _format_task_refs(parents))
+                            if children:
+                                lines.append("Children: " + _format_task_refs(children))
+                        lines.extend(["", f"Next: {next_action}"])
+                        text = "\n".join(lines)
+                        if len(text) > 3500:
+                            text = text[:3499].rstrip() + "…"
+                        send_kwargs: Dict[str, Any] = {
+                            "chat_id": int(query_chat_id),
+                            "text": text,
+                        }
+                        if query_thread_id is not None:
+                            send_kwargs["message_thread_id"] = int(query_thread_id)
+                        await self._bot.send_message(**send_kwargs)
+                        await query.answer(text="Summary sent.")
+                        _log_outcome("summary_sent")
+                    elif action == "h":
+                        if task.status != "blocked":
+                            _log_outcome("auto_handle_not_blocked")
+                            await query.answer(text="Review & fix only applies to blocked review tasks.")
+                            return
+                        if not payload.get("review_required"):
+                            _log_outcome("auto_handle_not_review_required")
+                            await query.answer(text="Review & fix only applies to review-required tasks.")
+                            return
+                        state_ok, state_reason = _matches_current_blocked_state(require_review_required=True)
+                        if not state_ok:
+                            if state_reason == "stale":
+                                _log_outcome("auto_handle_stale")
+                                await query.answer(text="Kanban action is stale; request a fresh notification.")
+                            else:
+                                _log_outcome("auto_handle_not_review_required")
+                                await query.answer(text="Review & fix only applies to review-required tasks.")
+                            return
+                        from hermes_cli import kanban as _kanban_cli
+
+                        review_task = _kanban_cli.create_review_task_for_target(
+                            conn,
+                            task,
+                            assignee="reviewer",
+                            author="telegram",
+                            priority=max(int(getattr(task, "priority", 0) or 0), 0) + 1,
+                        )
+                        visible = (
+                            f"🤖 Kanban review queued: {_task_ref()} → "
+                            f"{review_task.title} ({review_task.id})\n"
+                            "Hermes will verify the handoff independently; no manual task management needed."
+                        )
+                        await _send_kanban_confirmation(visible)
+                        await query.answer(text="Review & fix queued.")
+                        _log_outcome("auto_review_queued")
+                    elif action == "r":
+                        if task.status == "blocked":
+                            state_ok, state_reason = _matches_current_blocked_state(require_review_required=False)
+                            if not state_ok and state_reason == "stale":
+                                _log_outcome("retry_stale")
+                                await query.answer(text="Kanban action is stale; request a fresh notification.")
+                                return
+                        ok = _kb.unblock_task(conn, task_id)
+                        answer = "Retry queued." if ok else "Task is not blocked/scheduled."
+                        visible = (
+                            f"↻ Kanban retry queued: {_task_ref()}"
+                            if ok else f"↻ Kanban retry not queued: {_task_ref()} is not blocked/scheduled."
+                        )
+                        await _send_kanban_confirmation(visible)
+                        await query.answer(text=answer)
+                        _log_outcome("retry_queued" if ok else "retry_not_blocked")
+                    elif action == "a":
+                        ok = _kb.archive_task(conn, task_id)
+                        answer = "Archived." if ok else "Task was already archived."
+                        visible = (
+                            f"🗄️ Kanban archived: {_task_ref()}"
+                            if ok else f"🗄️ Kanban already archived: {_task_ref()}"
+                        )
+                        await _send_kanban_confirmation(visible)
+                        await query.answer(text=answer)
+                        _log_outcome("archived" if ok else "already_archived")
+                    elif action == "d":
+                        if task.status != "blocked":
+                            _log_outcome("approve_done_not_blocked")
+                            await query.answer(text="Approve done only applies to blocked review tasks.")
+                            return
+                        if not payload.get("review_required"):
+                            _log_outcome("approve_done_not_review_required")
+                            await query.answer(text="Approve done only applies to review-required tasks.")
+                            return
+                        state_ok, state_reason = _matches_current_blocked_state(require_review_required=True)
+                        if await _answer_stale_or_scope(state_reason if not state_ok else "ok", action_label="approve_done"):
+                            return
+                        _kb.add_comment(conn, task_id, "telegram", "Approved done from Telegram Kanban button.")
+                        ok = _kb.complete_task(
+                            conn,
+                            task_id,
+                            summary="Approved done from Telegram Kanban button.",
+                        )
+                        answer = "Approved done." if ok else "Could not approve task."
+                        visible = (
+                            f"✅ Kanban approved done: {_task_ref()}"
+                            if ok else f"⚠️ Kanban approve done failed: {_task_ref()}"
+                        )
+                        await _send_kanban_confirmation(visible)
+                        await query.answer(text=answer)
+                        _log_outcome("approved_done" if ok else "approve_done_failed")
+                    else:
+                        _log_outcome("unknown_action")
+                        await query.answer(text="Unknown Kanban action.")
+                finally:
+                    conn.close()
+            except Exception as exc:
+                logger.error("Telegram Kanban callback failed: %s", exc, exc_info=True)
+                await query.answer(text="Kanban action failed; check gateway logs.")
             return
 
         # --- Exec approval callbacks (ea:choice:id) ---

@@ -1416,6 +1416,48 @@ class TestTaskCompletionGuidance:
             assert TASK_COMPLETION_GUIDANCE not in a._build_system_prompt()
 
 
+class TestLongActionRoutingGuidanceIntegration:
+    """Tests for config-gated advisory long-action routing guidance."""
+
+    def _make_agent(self, tools=("terminal", "process", "delegate_task"), enabled=True):
+        with (
+            patch("run_agent.get_tool_definitions", return_value=_make_tool_defs(*tools)),
+            patch("run_agent.check_toolset_requirements", return_value={}),
+            patch("run_agent.OpenAI"),
+            patch(
+                "hermes_cli.config.load_config",
+                return_value={"agent": {"long_action_routing_guidance": enabled}},
+            ),
+        ):
+            a = AIAgent(
+                model="anthropic/claude-opus-4.8",
+                api_key="test-key-1234567890",
+                base_url="https://openrouter.ai/api/v1",
+                quiet_mode=True,
+                skip_context_files=True,
+                skip_memory=True,
+            )
+            a.client = MagicMock()
+            return a
+
+    def test_default_injects_when_background_capable_tools_exist(self):
+        prompt = self._make_agent()._build_system_prompt()
+
+        assert "Long-running work routing" in prompt
+        assert "terminal(background=True" in prompt
+        assert "delegate_task" in prompt
+
+    def test_false_disables(self):
+        prompt = self._make_agent(enabled=False)._build_system_prompt()
+
+        assert "Long-running work routing" not in prompt
+
+    def test_no_background_capable_tools_no_injection(self):
+        prompt = self._make_agent(tools=("web_search", "read_file"))._build_system_prompt()
+
+        assert "Long-running work routing" not in prompt
+
+
 class TestEnvironmentProbeIntegration:
     """Tests for the local Python toolchain probe wiring (config.yaml
     ``agent.environment_probe``).  The probe itself is unit-tested in

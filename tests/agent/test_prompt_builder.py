@@ -23,6 +23,7 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE,
     TOOL_USE_ENFORCEMENT_MODELS,
     OPENAI_MODEL_EXECUTION_GUIDANCE,
+    build_long_action_routing_guidance,
     MEMORY_GUIDANCE,
     SESSION_SEARCH_GUIDANCE,
     PLATFORM_HINTS,
@@ -1240,6 +1241,40 @@ class TestOpenAIModelExecutionGuidance:
     def test_guidance_is_string(self):
         assert isinstance(OPENAI_MODEL_EXECUTION_GUIDANCE, str)
         assert len(OPENAI_MODEL_EXECUTION_GUIDANCE) > 100
+
+
+class TestLongActionRoutingGuidance:
+    """Tests for advisory routing guidance for actions likely to take >2-3 minutes."""
+
+    def test_empty_without_background_capable_tools(self):
+        assert build_long_action_routing_guidance({"web_search", "read_file"}) == ""
+
+    def test_includes_only_available_routing_surfaces(self):
+        guidance = build_long_action_routing_guidance(
+            {"terminal", "process", "delegate_task", "cronjob", "kanban_create"}
+        ).lower()
+
+        assert "2-3 minutes" in guidance
+        assert "terminal(background=true" in guidance
+        assert "notify_on_complete=true" in guidance
+        assert "delegate_task" in guidance
+        assert "cronjob" in guidance
+        assert "kanban_create" in guidance
+
+    def test_omits_unavailable_routing_surfaces(self):
+        guidance = build_long_action_routing_guidance({"terminal", "process"}).lower()
+
+        assert "terminal(background=true" in guidance
+        assert "delegate_task" not in guidance
+        assert "cronjob" not in guidance
+        assert "kanban_create" not in guidance
+
+    def test_guidance_is_advisory_not_surprising_automation(self):
+        guidance = build_long_action_routing_guidance({"terminal", "process"}).lower()
+
+        assert "advisory" in guidance
+        assert "do not auto-background" in guidance
+        assert "user explicitly asked" in guidance
 
 
 # =========================================================================
