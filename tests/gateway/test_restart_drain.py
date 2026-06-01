@@ -19,6 +19,7 @@ async def test_restart_command_while_busy_requests_drain_without_interrupt(monke
     # Ensure INVOCATION_ID is NOT set — systemd sets this in service mode,
     # which changes the restart call signature.
     monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(gateway_run, "_running_under_service_manager", lambda: False)
     runner, _adapter = make_restart_runner()
     runner.request_restart = MagicMock(return_value=True)
     event = MessageEvent(
@@ -45,6 +46,42 @@ async def test_restart_command_while_busy_requests_drain_without_interrupt(monke
     assert "Draining" in expected and "1" in expected
     running_agent.interrupt.assert_not_called()
     runner.request_restart.assert_called_once_with(detached=True, via_service=False)
+
+
+@pytest.mark.asyncio
+async def test_restart_command_under_service_manager_exits_for_supervisor_restart(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_running_under_service_manager", lambda: True)
+    runner, _adapter = make_restart_runner()
+    runner.request_restart = MagicMock(return_value=True)
+    event = MessageEvent(
+        text="/restart",
+        message_type=MessageType.TEXT,
+        source=make_restart_source(),
+        message_id="m1-service",
+    )
+
+    result = await runner._handle_message(event)
+
+    assert getattr(result, "text", result) == t("gateway.restart.restarting")
+    runner.request_restart.assert_called_once_with(detached=False, via_service=True)
+
+
+def test_running_under_service_manager_detects_macos_launchd(monkeypatch):
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(gateway_run.sys, "platform", "darwin")
+    monkeypatch.setattr(gateway_run.os, "getppid", lambda: 1)
+    monkeypatch.setattr(gateway_run.os.path, "exists", lambda path: False)
+
+    assert gateway_run._running_under_service_manager() is True
+
+
+def test_running_under_service_manager_keeps_foreground_macos_detached(monkeypatch):
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    monkeypatch.setattr(gateway_run.sys, "platform", "darwin")
+    monkeypatch.setattr(gateway_run.os, "getppid", lambda: 4242)
+    monkeypatch.setattr(gateway_run.os.path, "exists", lambda path: False)
+
+    assert gateway_run._running_under_service_manager() is False
 
 
 @pytest.mark.asyncio
