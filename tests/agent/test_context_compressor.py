@@ -16,6 +16,7 @@ def compressor():
             protect_first_n=2,
             protect_last_n=2,
             quiet_mode=True,
+            abort_on_summary_failure=False,
         )
         return c
 
@@ -120,6 +121,7 @@ class TestCompress:
                 protect_first_n=1,
                 protect_last_n=2,
                 quiet_mode=True,
+                abort_on_summary_failure=False,
             )
 
         msgs = [
@@ -217,7 +219,13 @@ class TestGenerateSummaryNoneContent:
     def test_none_content_in_system_message_compress(self):
         """System message with content=None should not crash during compress."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+            c = ContextCompressor(
+                model="test",
+                quiet_mode=True,
+                protect_first_n=2,
+                protect_last_n=2,
+                abort_on_summary_failure=False,
+            )
 
         msgs = [{"role": "system", "content": None}] + [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
@@ -811,14 +819,14 @@ class TestAuxModelFallbackSurfacedToCallers:
 
 
 class TestSummaryFailureTrackingForGatewayWarning:
-    """Default behavior (compression.abort_on_summary_failure=False):
+    """Legacy opt-out behavior (compression.abort_on_summary_failure=False):
     summary-generation failure inserts a static fallback placeholder and
     records dropped count + fallback flag so gateway hygiene & /compress
     can surface a visible warning."""
 
     def test_compress_records_fallback_and_dropped_count_on_summary_failure(self):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2, abort_on_summary_failure=False)
 
         msgs = [
             {"role": "system", "content": "sys"},
@@ -837,7 +845,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
         assert c._last_summary_fallback_used is True
         assert c._last_summary_dropped_count > 0
         assert c._last_summary_error is not None
-        # Default mode: abort flag must NOT fire.
+        # Legacy fallback mode: abort flag must NOT fire.
         assert c._last_compress_aborted is False
         assert any(
             isinstance(m.get("content"), str) and "Summary generation was unavailable" in m["content"]
@@ -846,7 +854,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
 
     def test_summary_failure_fallback_preserves_tool_paths_and_redacts_secret_context(self):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1, abort_on_summary_failure=False)
 
         secret = "ghp_" + ("a" * 36)
         msgs = [
@@ -883,7 +891,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
 
     def test_summary_failure_fallback_supports_object_tool_calls_and_content_path_mentions(self):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1, abort_on_summary_failure=False)
 
         tool_call = MagicMock()
         tool_call.id = "call-object"
@@ -915,7 +923,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
 
     def test_summary_failure_fallback_preserves_last_dropped_turns_without_tail(self):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1, abort_on_summary_failure=False)
 
         msgs = [
             {"role": "system", "content": "sys"},
@@ -939,7 +947,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
 
     def test_summary_failure_fallback_is_bounded(self):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=1, protect_last_n=1, abort_on_summary_failure=False)
 
         long_text = "important detail " * 2000
         msgs = [
@@ -967,7 +975,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
         mock_response.choices[0].message.content = "summary text"
 
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2, abort_on_summary_failure=False)
 
         msgs = [
             {"role": "system", "content": "sys"},
@@ -992,7 +1000,7 @@ class TestSummaryFailureTrackingForGatewayWarning:
 
 
 class TestAbortOnSummaryFailure:
-    """Opt-in behavior (compression.abort_on_summary_failure=True):
+    """Default fail-closed behavior (compression.abort_on_summary_failure=True):
     summary-generation failure ABORTS compression entirely — returns the
     original messages unchanged and sets _last_compress_aborted=True so
     gateway hygiene & /compress can surface a visible warning."""
@@ -1009,15 +1017,21 @@ class TestAbortOnSummaryFailure:
             {"role": "user", "content": "msg 7"},
         ]
 
-    def _make_compressor(self):
+    def _make_compressor(self, *, explicit: bool = True):
         with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-            return ContextCompressor(
-                model="test",
-                quiet_mode=True,
-                protect_first_n=2,
-                protect_last_n=2,
-                abort_on_summary_failure=True,
-            )
+            kwargs = {
+                "model": "test",
+                "quiet_mode": True,
+                "protect_first_n": 2,
+                "protect_last_n": 2,
+            }
+            if explicit:
+                kwargs["abort_on_summary_failure"] = True
+            return ContextCompressor(**kwargs)
+
+    def test_constructor_defaults_to_abort_on_summary_failure(self):
+        c = self._make_compressor(explicit=False)
+        assert c.abort_on_summary_failure is True
 
     def test_compress_aborts_and_preserves_messages_on_summary_failure(self):
         c = self._make_compressor()
@@ -1630,6 +1644,7 @@ class TestSummaryTargetRatio:
                 quiet_mode=True,
                 protect_first_n=0,
                 protect_last_n=2,
+                abort_on_summary_failure=False,
             )
         msgs = (
             [{"role": "system", "content": "System prompt"}]

@@ -3427,3 +3427,54 @@ class TestAuxUnhealthyCache:
             )
             # After the 402, OpenRouter is in the unhealthy cache.
             assert _is_provider_unhealthy("openrouter") is True
+
+
+class TestConfiguredAuxiliaryFallbackChain:
+    def test_resolve_single_provider_uses_explicit_url_and_key_keywords(self, monkeypatch):
+        import agent.auxiliary_client as aux
+
+        calls = []
+
+        def fake_resolve_provider_client(**kwargs):
+            calls.append(kwargs)
+            return object(), kwargs.get("model")
+
+        monkeypatch.setattr(aux, "resolve_provider_client", fake_resolve_provider_client)
+
+        client = aux._resolve_single_provider(
+            "anthropic",
+            "claude-sonnet-4-5-20250929",
+            "https://api.anthropic.com",
+            "test-key",
+        )
+
+        assert client is not None
+        assert calls == [{
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5-20250929",
+            "explicit_base_url": "https://api.anthropic.com",
+            "explicit_api_key": "test-key",
+        }]
+
+    def test_configured_fallback_chain_can_resolve_anthropic_entry(self, monkeypatch):
+        import agent.auxiliary_client as aux
+
+        sentinel = object()
+        monkeypatch.setattr(
+            aux,
+            "_get_auxiliary_task_config",
+            lambda task: {
+                "fallback_chain": [
+                    {"provider": "anthropic", "model": "claude-sonnet-4-5-20250929"}
+                ]
+            },
+        )
+        monkeypatch.setattr(aux, "_resolve_single_provider", lambda *args, **kwargs: sentinel)
+
+        client, model, label = aux._try_configured_fallback_chain(
+            "compression", "openai-codex", reason="timeout"
+        )
+
+        assert client is sentinel
+        assert model == "claude-sonnet-4-5-20250929"
+        assert label == "fallback_chain[0](anthropic)"
